@@ -356,14 +356,23 @@ def _fetch(client, uid, heartbeat=None):
     result, data = _uid_fetch(client, uid, '(UID RFC822.SIZE BODY.PEEK[])', 'body')
     if result != 'OK':
         failure = _fetch_error(uid, 'body', result, data)
-        if failure.detail.get('imap_status') in {'BAD', 'BYE'} or failure.detail.get('response_code') in _FETCH_AUTH_CODES:
+        if (expected_size == 0 or failure.detail.get('imap_status') in {'BAD', 'BYE'}
+                or failure.detail.get('response_code') in _FETCH_AUTH_CODES):
             raise failure
-    raw = _fetch_payload(data, uid, expected_size) if result == 'OK' else None
-    if raw is not None and len(raw) == expected_size:
-        return raw, None
-    # Some IMAP servers reject a full literal while allowing bounded reads.
+    else:
+        try:
+            raw = _fetch_payload(data, uid, expected_size)
+        except MailFailure as failure:
+            if expected_size == 0 or failure.code != 'imap_body_incomplete':
+                raise
+        else:
+            if raw is not None and len(raw) == expected_size:
+                return raw, None
+            if expected_size == 0:
+                raise _fetch_error(uid, 'body_integrity', result, code='imap_body_incomplete')
+    # A rejected or malformed full literal can still be read in bounded ranges.
     # Retry this same UID with RFC-compliant BODY.PEEK[] ranges, never RFC822
-    # (which could set Seen), and never move a checkpoint on a failed read.
+    # (which could set Seen). Validate each range independently of the full reply.
     parts, offset = [], 0
     while offset < expected_size:
         count = min(FETCH_CHUNK_BYTES, expected_size - offset)

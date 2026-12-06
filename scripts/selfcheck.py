@@ -26,7 +26,9 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 CUSTOMER_SYMPTOM = ('Периодически привод останавливается после захвата брикетов. Как будто чего-то ждёт. '
     'После ручного перемещения и сброса запуска машина снова работает. Какие сведения нужны для безопасной диагностики?')
-WEB_PROBE = 'Veichi SD700. Где найти официальное руководство по эксплуатации этой модели?'
+WEB_PROBE = ('Veichi SD700. Где найти официальное руководство по эксплуатации этой модели? '
+             'Приведи короткую дословную цитату из руководства на языке оригинала.')
+WEB_PROBE_CALL_LIMIT = 4  # Two search attempts and up to two generations.
 
 
 def result(identifier, status, title, details, evidence=None, resolution=''):
@@ -198,6 +200,29 @@ def application_turns(client, recorder, name, messages):
     return rows
 
 
+def check_web_answer(row=None, *, call_limit_reached=False):
+    diagnostic = (row.get('provider_diagnostics') or {}) if row else {}
+    title = 'Ответ с официальным источником'
+    if diagnostic.get('web_lookup_status') != 'found':
+        return result('web.answer', 'skipped', title, 'Для проверки ответа нужна найденная выдержка.')
+
+    sources = sum(source.get('source_type') == 'official_web' and bool(source.get('url') and source.get('text'))
+                  for source in row['sources'])
+    evidence = {'http_status': row['http_status'], 'source_count': sources, 'provider_diagnostics': diagnostic}
+    if call_limit_reached:
+        return result('web.answer', 'fail', title, 'Проверка исчерпала лимит вызовов до завершения ответа.',
+                      {**evidence, 'code': 'diagnostic_call_limit'}, 'Передайте support_report.json для разбора.')
+    if (not 200 <= row['http_status'] < 300 or row['engine'] != 'openai'
+            or not row['provider_response_id'] or not row['response']):
+        return result('web.answer', 'fail', title, 'Источник найден, но приложение не приняло итоговый ответ.',
+                      evidence, 'Передайте support_report.json с этапом и кодом ошибки.')
+    if not sources:
+        return result('web.answer', 'warn', title, 'Модель ответила, но в ответе нет принятой выдержки из официального источника.',
+                      evidence, 'Для разбора результата передайте support_report.json.')
+    return result('web.answer', 'pass', title, 'Приложение приняло ответ с проверенной выдержкой из официального источника.',
+                  evidence)
+
+
 def probe_integrations(models, *, check_model):
     """Use separate synthetic chats so plain generation and web lookup have separate outcomes."""
     import openai
@@ -206,13 +231,14 @@ def probe_integrations(models, *, check_model):
     from scripts.dialogue_diagnostics import ProviderRecorder, isolated_application
 
     checks = []
-    recorder = ProviderRecorder(live=True, limit=4 if check_model else 3)
+    recorder = ProviderRecorder(live=True, limit=WEB_PROBE_CALL_LIMIT + int(check_model))
     if not settings.openai_api_key:
         if check_model:
             checks.append(result('model.connection', 'skipped', 'OpenAI', 'Ключ OpenAI отсутствует.',
                                  {'code': 'missing_openai_key'}))
         checks.append(result('web.lookup', 'skipped', 'Веб-поиск', 'Ключ OpenAI отсутствует.',
                              {'code': 'missing_openai_key'}))
+        checks.append(check_web_answer())
         return checks, recorder
 
     web_enabled = settings.web_search_enabled and bool(official_domains())
@@ -247,10 +273,14 @@ def probe_integrations(models, *, check_model):
                 checks.append(result('web.lookup', outcome, 'Веб-поиск', message,
                     {'http_status': row['http_status'], **diagnostic},
                     '' if outcome == 'pass' else resolution))
+                checks.append(check_web_answer(row, call_limit_reached=any(
+                    request.get('turn') == 'web:1' and request.get('status') == 'blocked_call_limit'
+                    for request in recorder.requests)))
             else:
                 checks.append(result('web.lookup', 'skipped', 'Веб-поиск',
                     'Веб-поиск отключён или список разрешённых доменов пуст.',
                     resolution='Проверьте POSTEKS_WEB_SEARCH_ENABLED и POSTEKS_WEB_SEARCH_DOMAINS.'))
+                checks.append(check_web_answer())
     return checks, recorder
 
 
@@ -469,7 +499,8 @@ def main(argv=None):
             add(integration_checks)
             provider_requests.extend(integration_recorder.requests)
         elif not args.live:
-            add([result('web.lookup', 'skipped', 'Веб-поиск', 'Внешняя проверка не запрошена.')])
+            add([result('web.lookup', 'skipped', 'Веб-поиск', 'Внешняя проверка не запрошена.'),
+                 check_web_answer()])
 
         private['provider_requests'] = provider_requests
         stage = 'citation_validation'

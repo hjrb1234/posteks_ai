@@ -112,7 +112,8 @@ def test_output_token_limit_is_configurable_and_bounded(monkeypatch):
         Settings()
 
 
-def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False, web_output=(), web_error=None):
+def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False, web_output=(),
+                     web_error=None, web_repair=False):
     """Exercise the live orchestration branch without calling a real provider.
 
     The stub exists only in this test. Returned text is deliberately labelled
@@ -126,11 +127,12 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
     class StubOpenAI:
         def __init__(self, **kwargs):
             self.responses = self
+            self.web_generations = 0
 
         def create(self, **kwargs):
             requests.append(kwargs)
             if kwargs.get('tools'):
-                if web_error:
+                if web_error and (not web_repair or kwargs['model'] != 'gpt-5-mini'):
                     raise web_error
                 return SimpleNamespace(status='completed', id='resp_TEST_WEB', output=web_output,
                     usage=SimpleNamespace(input_tokens=10, output_tokens=20))
@@ -144,7 +146,12 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
                 plan = local_plan(context)
                 plan.update(action='answer', response_kind='conversation', technical_claims=[],
                             response='TEST application reply ' + str(len(requests)))
-                if 'Укажи источник' in context['message'] and context['sources']:
+                if web_repair and context.get('web_lookup_status') == 'found':
+                    self.web_generations += 1
+                    quote = context['sources'][0]['text'] if self.web_generations == 2 else 'Invented quote test.'
+                    plan.update(response_kind='technical', response='TEST: ' + quote + ' [1]',
+                                technical_claims=[{'text': quote, 'quote': quote, 'source_index': 1}])
+                elif 'Укажи источник' in context['message'] and context['sources']:
                     quote = context['sources'][0]['text']
                     plan.update(response_kind='technical', response='TEST: ' + quote + ' [1]',
                         technical_claims=[{'text': quote, 'quote': quote, 'source_index': 1}])
@@ -208,6 +215,7 @@ def test_short_integration_report_runs_web_and_imap_without_working_db(
     assert checks['mail.connection']['status'] == 'fail' and imap_modes == [settings.app_mode]
     assert checks['model.connection']['status'] == 'pass'
     assert checks['web.lookup']['status'] == web_status
+    assert checks['web.answer']['status'] == ('warn' if web_result == 'found' else 'skipped')
     if web_result == 'not_called':
         assert checks['web.lookup']['evidence']['web_lookup_error'] == 'web_search_not_completed'
     if web_result == 'rejected':
@@ -226,6 +234,38 @@ def test_short_integration_report_runs_web_and_imap_without_working_db(
     assert requests[1]['tools'][0]['filters'] == {'allowed_domains': ['veichi.com']}
     assert all(request['store'] is False for request in requests)
     assert not (tmp_path / 'absent.db').exists()
+
+
+@pytest.mark.parametrize('check_model', [True, False])
+def test_web_probe_finishes_citation_repair_after_model_fallback(env, monkeypatch, check_model):
+    import httpx
+    from openai import BadRequestError
+    from server import web_sources
+
+    url = 'https://veichi.com/manuals/sd700'
+    excerpt = 'VEICHI SD700 operation manual. TEST short documentation excerpt.'
+    request = httpx.Request('POST', 'https://api.openai.com/v1/responses')
+    web_error = BadRequestError('TEST tools rejection', response=httpx.Response(400, request=request),
+                                body={'param': 'tools'})
+    calls = install_sdk_stub(monkeypatch, web_repair=True, web_error=web_error, web_output=[
+        {'type': 'web_search_call', 'status': 'completed', 'action': {'sources': [{'url': url}]}},
+    ])
+    monkeypatch.setattr(settings, 'web_search_enabled', True)
+    monkeypatch.setattr(settings, 'web_search_domains', 'veichi.com')
+    monkeypatch.setattr(web_sources, '_get_document', lambda _client, link, *args: (link, excerpt))
+
+    checks, recorder = selfcheck.probe_integrations(
+        {'main': 'TEST', 'fast': 'TEST', 'vision': 'TEST', 'audio': 'TEST', 'embedding': 'TEST'},
+        check_model=check_model,
+    )
+    by_id = {row['id']: row for row in checks}
+    assert by_id['web.lookup']['status'] == by_id['web.answer']['status'] == 'pass'
+    assert by_id['web.answer']['evidence']['source_count'] == 1
+    assert by_id['web.answer']['evidence']['provider_diagnostics']['citation_retry']['citation_error'] == 'quote_not_in_source'
+    assert len(calls) == 4 + int(check_model)
+    assert [call['model'] for call in calls[-4:]] == ['TEST', 'gpt-5-mini', 'TEST', 'TEST']
+    assert all(record['provider_call_started'] for record in recorder.requests)
+    assert calls[-2]['input'] == calls[-1]['input']
 
 
 def test_live_branch_via_sdk_stub_exercises_all_routes_and_context_without_network(env, monkeypatch):

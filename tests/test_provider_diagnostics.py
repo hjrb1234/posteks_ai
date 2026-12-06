@@ -133,14 +133,20 @@ def test_no_usable_response_is_distinguished_without_leaking_body(configured, mo
     assert_private_absent(metadata, caplog)
 
 
-@pytest.mark.parametrize('claim,reason', [
-    ({'source_index': 2, 'quote': PRIVATE, 'text': PRIVATE}, 'source_index_out_of_range'),
-    ({'source_index': 1, 'quote': PRIVATE, 'text': PRIVATE}, 'quote_not_in_source'),
-    ({'source_index': 1, 'quote': 'Достоверная выдержка.', 'text': PRIVATE}, 'claim_not_in_quote'),
-    ({'source_index': 1, 'quote': '', 'text': ''}, 'quote_not_in_source'),
-    ({'source_index': 1, 'quote': 'Достоверная выдержка.', 'text': ' '}, 'claim_not_in_quote'),
+@pytest.mark.parametrize('claim,reason,repair_hint', [
+    ({'source_index': 2, 'quote': PRIVATE, 'text': PRIVATE}, 'source_index_out_of_range',
+     'Количество источников в sources: 1.'),
+    ({'source_index': 1, 'quote': PRIVATE, 'text': PRIVATE}, 'quote_not_in_source',
+     'Цитата для source_index=1 не найдена в text этого источника.'),
+    ({'source_index': 1, 'quote': 'Достоверная выдержка.', 'text': PRIVATE}, 'claim_not_in_quote',
+     'Поле text утверждения для source_index=1 не найдено внутри quote.'),
+    ({'source_index': 1, 'quote': '', 'text': ''}, 'quote_not_in_source',
+     'Цитата для source_index=1 не найдена в text этого источника.'),
+    ({'source_index': 1, 'quote': 'Достоверная выдержка.', 'text': ' '}, 'claim_not_in_quote',
+     'Поле text утверждения для source_index=1 не найдено внутри quote.'),
 ])
-def test_citation_failure_is_an_evidence_error_after_a_successful_api_call(configured, monkeypatch, caplog, claim, reason):
+def test_citation_failure_is_an_evidence_error_after_a_successful_api_call(
+        configured, monkeypatch, caplog, claim, reason, repair_hint):
     payload = context()
     payload['sources'] = [{'document_id': 123, 'page': 1, 'text': 'Достоверная выдержка.'}]
     proposed = local_plan(context())
@@ -154,6 +160,10 @@ def test_citation_failure_is_an_evidence_error_after_a_successful_api_call(confi
     assert diagnostic['citation_retry']['citation_error'] == reason
     assert metadata['usage'] == {'input_tokens': 40, 'output_tokens': 60}
     assert len(calls['requests']) == 2
+    initial, retry = calls['requests']
+    assert retry['input'] == initial['input']
+    assert repair_hint in retry['instructions']
+    assert PRIVATE not in json.dumps(retry)
     assert_private_absent(metadata, caplog)
 
 

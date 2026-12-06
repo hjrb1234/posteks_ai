@@ -22,7 +22,7 @@ if ($Offline) {
         $CheckArgs += '--live'
         Write-Host 'Расширенная проверка. До 20 запросов к OpenAI на тестовых данных.'
     } else {
-        Write-Host 'Проверка OpenAI, веб-поиска и IMAP. До 4 запросов к OpenAI на тестовых данных.'
+        Write-Host 'Проверка OpenAI, веб-поиска и IMAP. До 5 запросов к OpenAI на тестовых данных.'
     }
     Write-Host 'OpenAI использует квоту локального ключа. IMAP открывает папку только для чтения.'
 }

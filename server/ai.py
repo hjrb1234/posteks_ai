@@ -477,9 +477,25 @@ def generate_plan(session: Session, context: dict, selected_model: str | None = 
                 _validate_citations(plan, submitted_sources)
                 break
             except ProviderResponseFailure as exc:
+                reason = exc.details['citation_error']
+                index = exc.details['citation_source_index']
+                correction = {
+                    'source_index_out_of_range': (
+                        f'Количество источников в sources: {len(submitted_sources)}. '
+                        'Используй только их source_index. При пустом sources верни technical_claims=[] и ответ без ссылок.'
+                    ),
+                    'quote_not_in_source': (
+                        f'Цитата для source_index={index} не найдена в text этого источника. '
+                        'Скопируй короткий непрерывный фрагмент, сохраняя исходный язык, регистр и пунктуацию.'
+                    ),
+                    'claim_not_in_quote': (
+                        f'Поле text утверждения для source_index={index} не найдено внутри quote. '
+                        'Скопируй его дословно из quote. Поля text и quote могут совпадать.'
+                    ),
+                }[reason]
                 repair = instructions + (
                     '\nПредыдущий план не прошёл проверку цитат. Сформируй ответ заново. '
-                    'Указывай только source_index из источников и короткие дословные выдержки. '
+                    f'{correction} Пояснение или перевод помещай только в response. '
                     'Без подтверждения убери утверждение и ссылку, поясни, чего не хватает для ответа.'
                 )
                 estimated_total = (

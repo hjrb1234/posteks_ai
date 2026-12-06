@@ -89,6 +89,59 @@ def test_missing_full_literal_can_recover_by_partial_read():
     assert mail_sync._fetch(script, UID) == (raw, None)
 
 
+@pytest.mark.parametrize('full_response', [
+    body_response(b'bad-full', size=99),
+    body_response(b'bad-full', origin=4),
+])
+def test_invalid_full_literal_can_recover_through_verified_ranges(monkeypatch, full_response):
+    raw = b'abcdefgh'
+    monkeypatch.setattr(mail_sync, 'FETCH_CHUNK_BYTES', 4)
+    script = FetchScript([
+        size_response(len(raw)), full_response,
+        body_response(raw[:4], len(raw), origin=0),
+        body_response(raw[4:], len(raw), origin=4),
+    ])
+
+    assert mail_sync._fetch(script, UID) == (raw, None)
+    assert script.calls[2:] == [
+        '(UID RFC822.SIZE BODY.PEEK[]<0.4>)',
+        '(UID RFC822.SIZE BODY.PEEK[]<4.4>)',
+    ]
+
+
+def test_invalid_full_literal_does_not_make_another_uids_range_valid():
+    script = FetchScript([
+        size_response(8),
+        body_response(b'bad-full', origin=4),
+        body_response(b'otheruid', uid=999, origin=0),
+    ])
+
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._fetch(script, UID)
+
+    assert caught.value.code == 'imap_body_incomplete'
+    assert caught.value.detail['stage'] == 'body_integrity'
+
+
+@pytest.mark.parametrize(('full_response', 'code'), [
+    (('OK', [None]), 'imap_body_incomplete'),
+    (('NO', [b'Full literal unavailable']), 'imap_fetch_failed'),
+])
+def test_zero_size_does_not_substitute_an_empty_body_for_a_failed_fetch(full_response, code):
+    script = FetchScript([size_response(0), full_response])
+
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._fetch(script, UID)
+
+    assert caught.value.code == code
+    assert len(script.calls) == 2
+
+
+def test_zero_size_literal_returned_by_imap_can_be_read():
+    script = FetchScript([size_response(0), body_response(b'')])
+    assert mail_sync._fetch(script, UID) == (b'', None)
+
+
 @pytest.mark.parametrize('response', [
     body_response(b'12345678', 8, uid=999, origin=0),
     body_response(b'12345678', 8, origin=1),
