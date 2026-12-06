@@ -163,7 +163,9 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
     return requests
 
 
-@pytest.mark.parametrize(('web_result', 'web_status'), [('found', 'pass'), ('empty', 'warn'), ('rejected', 'fail')])
+@pytest.mark.parametrize(('web_result', 'web_status'), [
+    ('found', 'pass'), ('empty', 'warn'), ('not_called', 'fail'), ('rejected', 'fail'),
+])
 def test_short_integration_report_runs_web_and_imap_without_working_db(
         env, tmp_path, monkeypatch, capsys, web_result, web_status):
     import httpx
@@ -172,8 +174,10 @@ def test_short_integration_report_runs_web_and_imap_without_working_db(
     from server import web_sources
 
     url = 'https://veichi.com/manuals/sd700'
-    web_output = [{'type': 'web_search_call', 'status': 'completed',
-                   'action': {'sources': [{'url': url}]}}] if web_result == 'found' else []
+    web_output = []
+    if web_result in {'found', 'empty'}:
+        sources = [{'url': url}] if web_result == 'found' else []
+        web_output = [{'type': 'web_search_call', 'status': 'completed', 'action': {'sources': sources}}]
     web_error = None
     if web_result == 'rejected':
         response = httpx.Response(400, request=httpx.Request('POST', 'https://api.openai.com/v1/responses'),
@@ -204,6 +208,8 @@ def test_short_integration_report_runs_web_and_imap_without_working_db(
     assert checks['mail.connection']['status'] == 'fail' and imap_modes == [settings.app_mode]
     assert checks['model.connection']['status'] == 'pass'
     assert checks['web.lookup']['status'] == web_status
+    if web_result == 'not_called':
+        assert checks['web.lookup']['evidence']['web_lookup_error'] == 'web_search_not_completed'
     if web_result == 'rejected':
         evidence = checks['web.lookup']['evidence']
         assert evidence['http_status'] == 200 and evidence['stage'] == 'completed'

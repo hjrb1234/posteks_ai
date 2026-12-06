@@ -23,6 +23,7 @@ _TOPICS = (
 )
 MAX_SEARCH_OUTPUT = 900
 MAX_DOCUMENT_BYTES = 20 * 1024 * 1024
+WEB_SEARCH_FALLBACK_MODEL = 'gpt-5-mini'
 
 
 def official_domains() -> tuple[str, ...]:
@@ -113,22 +114,34 @@ def _field(value, name, default=None):
 
 
 def search_urls(provider, model: str, query: ManualQuery, domains: tuple[str, ...]):
+    """Return no result list when the provider did not complete a hosted search."""
+    tool = {'type': 'web_search', 'filters': {'allowed_domains': list(domains)}}
+    if model == WEB_SEARCH_FALLBACK_MODEL:
+        options = {'reasoning': {'effort': 'low'}, 'tool_choice': 'auto'}
+    else:
+        tool['search_context_size'] = 'low'
+        options = {'tool_choice': 'required'}
     response = provider.responses.create(model=model, input=query.search,
-        instructions=('Find the original public manufacturer manual or technical support page for this exact model. '
+        instructions=('Use web search to find the original public manufacturer manual or technical support page for this exact model. '
                       'Prefer official PDFs or manufacturer pages containing the specified alarm/topic. Return the links.'),
-        tools=[{'type': 'web_search', 'filters': {'allowed_domains': list(domains)}, 'search_context_size': 'low'}],
+        tools=[tool],
         include=['web_search_call.action.sources'],
-        tool_choice='required', max_tool_calls=2, max_output_tokens=MAX_SEARCH_OUTPUT, store=False, timeout=22)
+        max_tool_calls=2, max_output_tokens=MAX_SEARCH_OUTPUT, store=False, timeout=22, **options)
     citations, hits = [], []
+    completed = False
     for item in _field(response, 'output', []) or []:
         if _field(item, 'type') == 'web_search_call' and _field(item, 'status') == 'completed':
+            completed = True
             action = _field(item, 'action')
             hits.extend(_field(row, 'url') for row in _field(action, 'sources', []) or [])
             hits.append(_field(action, 'url'))
         for block in _field(item, 'content', []) or []:
             citations.extend(_field(a, 'url') for a in _field(block, 'annotations', []) or [] if _field(a, 'type') == 'url_citation')
+    usage = _field(response, 'usage')
+    if not completed:
+        return None, usage
     urls = list(dict.fromkeys(url for raw in citations + hits if (url := official_url(raw, domains))))[:4]
-    return urls, _field(response, 'usage')
+    return urls, usage
 
 
 class _PageText(HTMLParser):

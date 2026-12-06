@@ -383,24 +383,42 @@ def generate_plan(session: Session, context: dict, selected_model: str | None = 
         # business snapshot is already committed by the orchestrator; release
         # this read-only model/budget transaction before waiting on the network.
         session.commit()
-        from openai import OpenAI
+        from openai import BadRequestError, OpenAI
         diagnostic['stage'] = 'client_setup'
         client = OpenAI(api_key=settings.openai_api_key, timeout=45, max_retries=1)
-        from .web_sources import MAX_SEARCH_OUTPUT, manual_query, official_domains, read_official_sources, search_urls
+        from .web_sources import (
+            MAX_SEARCH_OUTPUT, WEB_SEARCH_FALLBACK_MODEL, manual_query, official_domains, read_official_sources, search_urls,
+        )
         query = manual_query(context) if settings.web_search_enabled else None
         domains = official_domains() if query else ()
         planned_cost = used + len(payload) + len(instructions) + settings.max_ai_output_tokens
         if query and domains and planned_cost + MAX_SEARCH_OUTPUT + 1500 < settings.max_ai_daily_tokens:
             web_status = 'unavailable'
+            search_model = model
+            diagnostic['web_lookup_model'] = search_model
             try:
-                urls, search_usage = search_urls(client, model, query, domains)
+                try:
+                    urls, search_usage = search_urls(client, search_model, query, domains)
+                except BadRequestError as exc:
+                    _, _, rejected = provider_failure(exc, 'web_lookup')
+                    if (search_model == WEB_SEARCH_FALLBACK_MODEL
+                            or rejected.get('provider_error_param') not in {'tools', 'tools.0', 'tools.0.type'}):
+                        raise
+                    # A different model can accept the hosted tool. Both requests
+                    # keep the same public query and provider-side domain filter.
+                    search_model = WEB_SEARCH_FALLBACK_MODEL
+                    diagnostic.update(web_lookup_model=search_model, web_lookup_retry=rejected)
+                    urls, search_usage = search_urls(client, search_model, query, domains)
                 counts = {key: int(_field(search_usage, key) or 0) for key in ('input_tokens', 'output_tokens')}
                 usage_counts = counts
                 diagnostic['usage'] = dict(counts)
-                session.add(AIUsage(model=model, **counts))
+                session.add(AIUsage(model=search_model, **counts))
                 session.commit()
-                web_sources = read_official_sources(urls, query, domains)
-                web_status = 'not_found'
+                web_sources = read_official_sources(urls, query, domains) if urls else []
+                if urls is None:
+                    diagnostic['web_lookup_error'] = 'web_search_not_completed'
+                else:
+                    web_status = 'not_found'
                 if web_sources:
                     web_status = 'context_limit'
                     candidate = submitted_sources[:4]

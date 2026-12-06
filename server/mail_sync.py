@@ -328,9 +328,17 @@ def _fetch_payload(data, uid, expected_size, *, offset=None):
     return matches[0]
 
 
+def _uid_fetch(client, uid, query, stage):
+    try:
+        return client.uid('fetch', str(uid), query)
+    except (imaplib.IMAP4.error, OSError) as error:
+        failure = _failure(error)
+        raise MailFailure(failure.code, failure.message, {'uid': uid, 'stage': stage}) from None
+
+
 def _fetch(client, uid, heartbeat=None):
     uid = int(uid)
-    result, data = client.uid('fetch', str(uid), '(UID RFC822.SIZE)')
+    result, data = _uid_fetch(client, uid, '(UID RFC822.SIZE)', 'size')
     if result != 'OK':
         raise _fetch_error(uid, 'size', result, data)
     sizes = []
@@ -345,7 +353,7 @@ def _fetch(client, uid, heartbeat=None):
     expected_size = sizes[0]
     if expected_size > MAX_IMAP_BYTES:
         return None, 'message_too_large'
-    result, data = client.uid('fetch', str(uid), '(UID RFC822.SIZE BODY.PEEK[])')
+    result, data = _uid_fetch(client, uid, '(UID RFC822.SIZE BODY.PEEK[])', 'body')
     if result != 'OK':
         failure = _fetch_error(uid, 'body', result, data)
         if failure.detail.get('imap_status') in {'BAD', 'BYE'} or failure.detail.get('response_code') in _FETCH_AUTH_CODES:
@@ -359,7 +367,7 @@ def _fetch(client, uid, heartbeat=None):
     parts, offset = [], 0
     while offset < expected_size:
         count = min(FETCH_CHUNK_BYTES, expected_size - offset)
-        result, data = client.uid('fetch', str(uid), f'(UID RFC822.SIZE BODY.PEEK[]<{offset}.{count}>)')
+        result, data = _uid_fetch(client, uid, f'(UID RFC822.SIZE BODY.PEEK[]<{offset}.{count}>)', 'body_partial')
         if result != 'OK':
             raise _fetch_error(uid, 'body_partial', result, data)
         part = _fetch_payload(data, uid, expected_size, offset=offset)

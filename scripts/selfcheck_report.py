@@ -76,11 +76,11 @@ _SAFE_KEYS = {
     'attachments_content_verified', 'model_learning_verified', 'body_read', 'bytes',
     'imap_status', 'response_code', 'transport_error_type',
     'citation_error', 'citation_source_index', 'citation_retry', 'reasoning_tokens', 'usage',
-    'web_lookup_status', 'web_lookup_error', 'web_lookup_diagnostics',
+    'web_lookup_status', 'web_lookup_error', 'web_lookup_diagnostics', 'web_lookup_model', 'web_lookup_retry',
 }
 _NESTED_KEYS = {'models', 'diagnostics', 'provider_diagnostics', 'runtime', 'folders',
                 'source_ids', 'sources', 'validation_errors', 'samples', 'missing_variable_names',
-                'first_missing_uids', 'citation_retry', 'usage', 'web_lookup_diagnostics'}
+                'first_missing_uids', 'citation_retry', 'usage', 'web_lookup_diagnostics', 'web_lookup_retry'}
 _NUMERIC_KEYS = {'days', 'history_days', 'uid', 'last_uid', 'history_last_uid', 'page', 'record_version',
     'document_id', 'solution_id', 'indexed', 'pending', 'processed', 'imported', 'duplicates', 'errors',
     'total', 'eligible', 'remaining', 'fetched', 'stored', 'sampled', 'mailbox_messages', 'unresolved_skips',

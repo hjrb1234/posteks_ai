@@ -246,10 +246,11 @@ def test_local_report_includes_only_allowlisted_failure_details_of_history_run(
     history = MailSyncRun(account_key=key, kind='history', status='failed', errors=1,
                           error_code=error_code, error=PRIVATE_BODY, progress=[{
                               'folder': 'private-folder-name',
+                              'kind': PRIVATE_ADDRESS,
                               'status': 'failed',
                               'error_code': error_code,
                               'error': PRIVATE_ADDRESS,
-                              'failure_detail': {'stage': stage, 'password': PRIVATE_PASSWORD},
+                              'failure_detail': {'stage': stage, 'uid': 1 << 32, 'password': PRIVATE_PASSWORD},
                               'remaining_in_search': 1441,
                           }])
     mailbox.add(history)
@@ -263,7 +264,8 @@ def test_local_report_includes_only_allowlisted_failure_details_of_history_run(
     assert record['status'] == 'warn'
     assert record['evidence']['history_run_id'] == history.id
     assert record['evidence']['remaining_in_search'] == 1441
-    assert {key: value for key, value in record['evidence'].items() if key in {'code', 'stage'}} == expected
+    diagnostic_keys = {'code', 'stage', 'uid', 'folder_kind'}
+    assert {key: value for key, value in record['evidence'].items() if key in diagnostic_keys} == expected
     encoded = json.dumps(report)
     assert all(value not in encoded for value in (PRIVATE_PASSWORD, PRIVATE_BODY, PRIVATE_ADDRESS, 'private-folder-name'))
     unchanged_business_tables(mailbox)

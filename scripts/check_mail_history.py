@@ -90,6 +90,12 @@ def _history_failure_evidence(current, history):
             stage = detail.get('stage')
             if isinstance(stage, str) and stage in _SAFE_STAGES:
                 evidence['stage'] = stage
+                uid = detail.get('uid')
+                if type(uid) is int and 1 <= uid <= 0xffffffff:
+                    evidence['uid'] = uid
+                kind = folder.get('kind')
+                if kind in ('inbox', 'sent'):
+                    evidence['folder_kind'] = kind
                 break
     return evidence
 

@@ -3,6 +3,8 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 
+from scripts.check_mail_history import check_mail_history
+from scripts.selfcheck_report import safe_support_payload
 from test_mail_sync import mail_app, MockIMAPServer, make_eml, run_sync
 
 
@@ -58,6 +60,15 @@ def test_history_progress_survives_mid_batch_network_failure_and_retry(mail_app)
     assert failed['status'] == 'failed'
     progress = status(mail_app)['history']
     assert progress['processed'] == 1 and progress['remaining'] == 2
+    inbox_progress = next(folder for folder in progress['folders'] if folder['kind'] == 'inbox')
+    assert inbox_progress['failure_detail'] == {'uid': 2, 'stage': 'size'}
+    with mail_app.factory() as session:
+        report = safe_support_payload(check_mail_history(session), {})
+    summary = next(check['evidence'] for check in report['checks'] if check['id'] == 'mail.history')
+    assert (summary['code'], summary['uid'], summary['stage'], summary['folder_kind']) == (
+        'imap_connection_failed', 2, 'size', 'inbox',
+    )
+    assert 'simulated temporary connection loss' not in str(report)
     completed = run_sync(mail_app, server, kind='history', batch_size=100, run_id=failed['id'])
     assert completed['status'] == 'completed' and completed['errors'] == 0
     history = status(mail_app)['history']

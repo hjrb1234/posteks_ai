@@ -3,6 +3,8 @@ from time import monotonic
 from types import SimpleNamespace
 
 import httpx
+import pytest
+from sqlalchemy import select
 
 from test_conversation_model import natural, post, strict
 from test_core import env
@@ -62,9 +64,11 @@ def test_pdf_evidence_keeps_the_original_page():
     assert sources[0]['text'] == 'Er.810. Synthetic alarm, no service action.'
 
 
-def test_web_source_is_grounded_and_survives_public_history(strict, monkeypatch):
+@pytest.mark.parametrize('reject_primary', [False, True])
+def test_web_source_is_grounded_and_survives_public_history(strict, monkeypatch, reject_primary):
     import openai
     from server.config import settings
+    from server.models import AIUsage
 
     monkeypatch.setattr(settings, 'web_search_enabled', True)
     monkeypatch.setattr(settings, 'web_search_domains', 'veichi.com')
@@ -78,7 +82,13 @@ def test_web_source_is_grounded_and_survives_public_history(strict, monkeypatch)
             calls.append(kwargs)
             usage = SimpleNamespace(input_tokens=10, output_tokens=15)
             if kwargs.get('tools'):
+                if reject_primary and len(calls) == 1:
+                    response = httpx.Response(400, request=httpx.Request('POST', 'https://api.openai.com/v1/responses'),
+                                              headers={'x-request-id': 'req_TEST_TOOLS_REJECTED'})
+                    raise openai.BadRequestError('TEST: tools rejected', response=response, body={'param': 'tools'})
                 return SimpleNamespace(usage=usage, output=[{
+                    'type': 'web_search_call', 'status': 'completed',
+                }, {
                     'type': 'message', 'content': [{'annotations': [
                         {'type': 'url_citation', 'url': MANUAL_URL},
                         {'type': 'url_citation', 'url': 'https://bad.invalid/foo'},
@@ -106,8 +116,24 @@ def test_web_source_is_grounded_and_survives_public_history(strict, monkeypatch)
     assert answer['message']['sources'][0]['source_type'] == 'official_web'
     assert answer['message']['sources'][0]['url'] == MANUAL_URL
     assert answer['usage'] == {'input_tokens': 20, 'output_tokens': 30}
-    assert len(calls) == 2 and calls[0]['input'] == 'VEICHI SD700 Er.810 encoder alarm troubleshooting'
-    assert 'PRIVATE_CLIENT_MARKER' not in json.dumps(calls[0])
-    assert calls[0]['tools'][0]['filters'] == {'allowed_domains': ['veichi.com']}
+    search_calls, generation = calls[:-1], calls[-1]
+    assert len(search_calls) == (2 if reject_primary else 1)
+    for call in search_calls:
+        assert call['input'] == 'VEICHI SD700 Er.810 encoder alarm troubleshooting'
+        assert 'PRIVATE_CLIENT_MARKER' not in json.dumps(call)
+        assert call['tools'][0]['filters'] == {'allowed_domains': ['veichi.com']}
+        assert call['store'] is False
+    assert generation['model'] == search_calls[0]['model']
+    if reject_primary:
+        retry = search_calls[1]
+        assert retry['model'] == 'gpt-5-mini'
+        assert retry['reasoning'] == {'effort': 'low'} and retry['tool_choice'] == 'auto'
+        diagnostic = answer['provider_diagnostics']
+        assert diagnostic['web_lookup_model'] == retry['model']
+        assert diagnostic['web_lookup_retry']['provider_error_param'] == 'tools'
+        with strict.factory() as session:
+            assert session.scalars(select(AIUsage.model).order_by(AIUsage.id)).all() == [
+                retry['model'], generation['model'],
+            ]
     history = strict.client.get('/api/conversations/' + answer['conversation_id']).json()['messages']
     assert history[-1]['sources'][0]['url'] == MANUAL_URL

@@ -242,6 +242,8 @@ def probe_integrations(models, *, check_model):
                 if diagnostic.get('web_lookup_error') == 'provider_request_rejected':
                     message = 'Провайдер отклонил запрос веб-поиска. Результат генерации показан в проверке OpenAI.'
                     resolution = 'Передайте support_report.json. Код и параметр отказа, если их вернул API, указаны в технических сведениях.'
+                elif diagnostic.get('web_lookup_error') == 'web_search_not_completed':
+                    message = 'OpenAI не вернул завершённый вызов веб-поиска.'
                 checks.append(result('web.lookup', outcome, 'Веб-поиск', message,
                     {'http_status': row['http_status'], **diagnostic},
                     '' if outcome == 'pass' else resolution))

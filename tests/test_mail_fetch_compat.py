@@ -3,7 +3,9 @@
 These are protocol fixtures, not a claim of live access to a Yandex mailbox.
 """
 from collections import deque
+import imaplib
 import re
+import ssl
 import threading
 
 import pytest
@@ -25,7 +27,10 @@ class FetchScript:
         assert command.lower() == 'fetch' and int(uid) == UID
         assert 'BODY[' not in query.replace('BODY.PEEK[', '')  # no Seen-setting request
         self.calls.append(query)
-        return self.responses.popleft()
+        response = self.responses.popleft()
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
 def size_response(size, uid=UID):
@@ -109,6 +114,30 @@ def test_failed_read_contains_safe_stage_uid_status_but_not_server_raw_text():
     assert error.detail == {'uid': UID, 'stage': 'body_partial', 'imap_status': 'NO', 'response_code': 'UNAVAILABLE'}
     assert 'UID 73' in error.message and 'NO [UNAVAILABLE]' in error.message
     assert 'example.com' not in str(error) and 'sensitive-token' not in str(error)
+
+
+@pytest.mark.parametrize(('stage', 'exception', 'code'), [
+    ('size', imaplib.IMAP4.error, 'imap_protocol_failed'),
+    ('body', imaplib.IMAP4.abort, 'imap_protocol_failed'),
+    ('body_partial', TimeoutError, 'imap_connection_failed'),
+    ('body_partial', ssl.SSLError, 'imap_tls_failed'),
+])
+def test_imaplib_exceptions_keep_fetch_stage_and_uid(stage, exception, code):
+    private_response = 'Mailbox rejected command for private@example.invalid'
+    responses = []
+    if stage != 'size':
+        responses.append(size_response(8))
+    if stage == 'body_partial':
+        responses.append(('NO', [b'Full literal unavailable']))
+    script = FetchScript([*responses, exception(private_response)])
+
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._fetch(script, UID)
+
+    assert caught.value.code == code
+    assert caught.value.detail == {'uid': UID, 'stage': stage}
+    assert private_response not in str(caught.value)
+    assert len(script.calls) == len(responses) + 1
 
 
 @pytest.mark.parametrize('result,data', [
