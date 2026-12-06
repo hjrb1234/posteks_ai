@@ -40,8 +40,8 @@ _KNOWN_ERRORS = {
     'selfcheck_time_limit': 'Достигнут предел времени почтовой проверки. Уже полученные результаты сохранены; полный импорт не запускался.',
 }
 _SAFE_STAGES = {'size', 'body', 'body_partial', 'body_integrity'}
-_SAFE_RESPONSE_CODES = {'AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED', 'PRIVACYREQUIRED',
-                        'NOPERM', 'LIMIT', 'TOOBIG', 'UNAVAILABLE', 'SERVERBUG', 'NONEXISTENT', 'CANNOT'}
+_SAFE_RESPONSE_CODES = mail_sync._FETCH_RESPONSE_CODES | {'UNKNOWN'}
+_SAFE_FETCH_ERRORS = {'IMAP4.error', 'IMAP4.abort', 'IMAP4.readonly', 'TimeoutError', 'OSError', 'SSLError'}
 _HISTORY_ERROR_CODES = _KNOWN_ERRORS.keys() | {
     'imap_repeated_fetch_failed', 'invalid_folder', 'mail_lease_lost', 'mail_processing_failed',
 }
@@ -52,19 +52,25 @@ def _record(identifier, status, title, details, evidence=None, resolution=''):
             'evidence': evidence or {}, 'resolution': resolution}
 
 
+def _fetch_evidence(detail):
+    evidence = {}
+    uid = detail.get('uid')
+    if type(uid) is int and 1 <= uid <= 0xffffffff:
+        evidence['uid'] = uid
+    fields = {'stage': _SAFE_STAGES, 'imap_status': {'OK', 'NO', 'BAD', 'BYE', 'UNKNOWN'},
+              'response_code': _SAFE_RESPONSE_CODES, 'transport_error_type': _SAFE_FETCH_ERRORS}
+    for name, allowed in fields.items():
+        value = detail.get(name)
+        if isinstance(value, str) and value in allowed:
+            evidence[name] = value
+    return evidence
+
+
 def _safe_failure(error):
     failure = mail_sync._failure(error)
     code = failure.code if failure.code in _KNOWN_ERRORS else 'mail_check_failed'
-    evidence = {'code': code}
     detail = failure.detail if isinstance(failure.detail, dict) else {}
-    if isinstance(detail.get('uid'), int) and detail['uid'] > 0:
-        evidence['uid'] = detail['uid']
-    if detail.get('stage') in _SAFE_STAGES:
-        evidence['stage'] = detail['stage']
-    if detail.get('imap_status') in {'OK', 'NO', 'BAD', 'BYE', 'UNKNOWN'}:
-        evidence['imap_status'] = detail['imap_status']
-    if detail.get('response_code') in _SAFE_RESPONSE_CODES:
-        evidence['response_code'] = detail['response_code']
+    evidence = {'code': code, **_fetch_evidence(detail)}
     return evidence, _KNOWN_ERRORS.get(code, 'Почтовая проверка не выполнена. Передайте безопасный код ошибки из отчёта; секреты и тексты писем не нужны.')
 
 
@@ -87,12 +93,9 @@ def _history_failure_evidence(current, history):
     for folder in failed_folders:
         detail = folder.get('failure_detail')
         if folder.get('error_code') == code and isinstance(detail, dict):
-            stage = detail.get('stage')
-            if isinstance(stage, str) and stage in _SAFE_STAGES:
-                evidence['stage'] = stage
-                uid = detail.get('uid')
-                if type(uid) is int and 1 <= uid <= 0xffffffff:
-                    evidence['uid'] = uid
+            safe = _fetch_evidence(detail)
+            if 'stage' in safe:
+                evidence.update(safe)
                 kind = folder.get('kind')
                 if kind in ('inbox', 'sent'):
                     evidence['folder_kind'] = kind

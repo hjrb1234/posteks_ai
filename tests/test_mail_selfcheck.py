@@ -234,8 +234,11 @@ def test_local_report_requires_both_completed_folders_and_does_not_write_control
 
 @pytest.mark.parametrize(('newer_runs', 'error_code', 'stage', 'expected'), [
     (1, 'imap_repeated_fetch_failed', 'body_partial',
-     {'code': 'imap_repeated_fetch_failed', 'stage': 'body_partial'}),
-    (20, 'imap_fetch_failed', 'size', {'code': 'imap_fetch_failed', 'stage': 'size'}),
+     {'code': 'imap_repeated_fetch_failed', 'stage': 'body_partial', 'imap_status': 'BAD',
+      'response_code': 'CLIENTBUG', 'transport_error_type': 'IMAP4.error'}),
+    (20, 'imap_fetch_failed', 'size',
+     {'code': 'imap_fetch_failed', 'stage': 'size', 'imap_status': 'BAD',
+      'response_code': 'CLIENTBUG', 'transport_error_type': 'IMAP4.error'}),
     (0, 'imap_fetch_failed', PRIVATE_PASSWORD, {'code': 'imap_fetch_failed'}),
     (0, PRIVATE_PASSWORD, 'body', {}),
 ])
@@ -250,7 +253,9 @@ def test_local_report_includes_only_allowlisted_failure_details_of_history_run(
                               'status': 'failed',
                               'error_code': error_code,
                               'error': PRIVATE_ADDRESS,
-                              'failure_detail': {'stage': stage, 'uid': 1 << 32, 'password': PRIVATE_PASSWORD},
+                              'failure_detail': {'stage': stage, 'uid': 1 << 32, 'password': PRIVATE_PASSWORD,
+                                  'imap_status': 'BAD', 'response_code': 'CLIENTBUG',
+                                  'transport_error_type': 'IMAP4.error' if stage != PRIVATE_PASSWORD else PRIVATE_PASSWORD},
                               'remaining_in_search': 1441,
                           }])
     mailbox.add(history)
@@ -264,7 +269,7 @@ def test_local_report_includes_only_allowlisted_failure_details_of_history_run(
     assert record['status'] == 'warn'
     assert record['evidence']['history_run_id'] == history.id
     assert record['evidence']['remaining_in_search'] == 1441
-    diagnostic_keys = {'code', 'stage', 'uid', 'folder_kind'}
+    diagnostic_keys = {'code', 'stage', 'uid', 'folder_kind', 'imap_status', 'response_code', 'transport_error_type'}
     assert {key: value for key, value in record['evidence'].items() if key in diagnostic_keys} == expected
     encoded = json.dumps(report)
     assert all(value not in encoded for value in (PRIVATE_PASSWORD, PRIVATE_BODY, PRIVATE_ADDRESS, 'private-folder-name'))

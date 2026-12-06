@@ -1,6 +1,10 @@
 """A recent first poll is distinct from an explicit, resumable year import."""
 from datetime import datetime, timedelta, timezone
+import imaplib
+import ssl
+import threading
 
+import pytest
 from sqlalchemy import select
 
 from scripts.check_mail_history import check_mail_history
@@ -55,18 +59,20 @@ def test_one_year_job_reports_all_batches_duplicates_and_persistent_coverage(mai
 
 def test_history_progress_survives_mid_batch_network_failure_and_retry(mail_app):
     server = MockIMAPServer({uid: make_eml(f'<retry-year-{uid}@tests.invalid>') for uid in [1, 2, 3]})
-    server.fail_once.add(('INBOX', 2))
+    server.fail_once.update({('INBOX', 2), ('INBOX', 3)})
     failed = run_sync(mail_app, server, kind='history', batch_size=100)
     assert failed['status'] == 'failed'
+    assert server.connections == 2  # One reconnect in this batch, not one per UID.
     progress = status(mail_app)['history']
-    assert progress['processed'] == 1 and progress['remaining'] == 2
+    assert progress['processed'] == 2 and progress['remaining'] == 1
     inbox_progress = next(folder for folder in progress['folders'] if folder['kind'] == 'inbox')
-    assert inbox_progress['failure_detail'] == {'uid': 2, 'stage': 'size'}
+    assert inbox_progress['history_last_uid'] == 2
+    assert inbox_progress['failure_detail'] == {'uid': 3, 'stage': 'size', 'transport_error_type': 'OSError'}
     with mail_app.factory() as session:
         report = safe_support_payload(check_mail_history(session), {})
     summary = next(check['evidence'] for check in report['checks'] if check['id'] == 'mail.history')
     assert (summary['code'], summary['uid'], summary['stage'], summary['folder_kind']) == (
-        'imap_connection_failed', 2, 'size', 'inbox',
+        'imap_connection_failed', 3, 'size', 'inbox',
     )
     assert 'simulated temporary connection loss' not in str(report)
     completed = run_sync(mail_app, server, kind='history', batch_size=100, run_id=failed['id'])
@@ -74,6 +80,95 @@ def test_history_progress_survives_mid_batch_network_failure_and_retry(mail_app)
     history = status(mail_app)['history']
     assert history['completed'] and history['processed'] == 3
     assert history['folders'][0]['failed_attempts'] == 1 or history['folders'][1]['failed_attempts'] == 1
+
+
+class InterruptedSentServer(MockIMAPServer):
+    def __init__(self, error, *, before_reconnect=None):
+        super().__init__(inbox={1: make_eml('<inbox@tests.invalid>')},
+                         sent={1434: make_eml('<sent@tests.invalid>')})
+        self.error = error
+        self.before_reconnect = before_reconnect
+        self.clients = []
+        self.aborted_session_closed = False
+
+    def factory(self, *args, **kwargs):
+        if self.connections:
+            assert self.aborted_session_closed
+            if self.before_reconnect:
+                self.before_reconnect()
+        client = super().factory(*args, **kwargs)
+        self.clients.append(client)
+        if self.connections == 1:
+            uid_command = client.uid
+
+            def fail_sent_size(command, *arguments):
+                if command == 'fetch' and client.folder == 'Sent' and arguments[0] == '1434':
+                    self.calls.append(('sent_fetch_failed',))
+                    raise self.error
+                return uid_command(command, *arguments)
+
+            def shutdown():
+                self.aborted_session_closed = True
+
+            client.uid = fail_sent_size
+            client.shutdown = shutdown
+        return client
+
+
+def test_history_reconnects_after_imap_abort_and_resumes_same_sent_uid(mail_app):
+    server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'))
+    active_clients = []
+    server.on_fetch = lambda folder, uid: active_clients.append(mail_app.sync._worker_client)
+
+    result = run_sync(mail_app, server, kind='history', stop_event=threading.Event())
+
+    assert result['status'] == 'completed' and result['imported'] == 2 and result['errors'] == 0
+    assert server.connections == 2 and server.fetched_uids() == [1]
+    assert server.fetched_uids('Sent') == [1434]
+    assert [('select', 'Sent', True)] * 2 == [call for call in server.calls if call[:2] == ('select', 'Sent')]
+    assert active_clients == server.clients
+    assert server.aborted_session_closed and mail_app.sync._worker_client is None
+
+
+def test_history_reconnect_rejects_changed_uidvalidity(mail_app):
+    server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'))
+    def change_mailbox_epoch():
+        server.validity['Sent'] += 1
+    server.before_reconnect = change_mailbox_epoch
+
+    result = run_sync(mail_app, server, kind='history')
+
+    assert result['status'] == 'failed' and result['error_code'] == 'imap_uidvalidity_changed'
+    assert server.connections == 2 and server.fetched_uids('Sent') == []
+    history = status(mail_app)['history']
+    sent = next(folder for folder in history['folders'] if folder['kind'] == 'sent')
+    assert sent['history_last_uid'] == 0 and sent['remaining_in_search'] == 1
+
+
+def test_worker_stops_during_reconnect_before_repeating_fetch(mail_app):
+    stop = threading.Event()
+    server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'), before_reconnect=stop.set)
+
+    result = run_sync(mail_app, server, kind='history', stop_event=stop)
+
+    assert result['status'] == 'queued' and result['imported'] == 1
+    assert server.connections == 2 and server.fetched_uids('Sent') == []
+    assert mail_app.sync._worker_client is None
+
+
+@pytest.mark.parametrize(('error', 'code'), [
+    (imaplib.IMAP4.error('Unexpected command response'), 'imap_protocol_failed'),
+    (imaplib.IMAP4.abort('[AUTHENTICATIONFAILED] Authentication expired'), 'imap_connection_failed'),
+    (imaplib.IMAP4.abort('[LIMIT] Too many requests'), 'imap_connection_failed'),
+    (ssl.SSLError('Synthetic TLS error'), 'imap_tls_failed'),
+])
+def test_history_does_not_reconnect_after_fatal_fetch_errors(mail_app, error, code):
+    server = InterruptedSentServer(error)
+
+    result = run_sync(mail_app, server, kind='history')
+
+    assert result['status'] == 'failed' and result['error_code'] == code
+    assert server.connections == 1 and server.fetched_uids('Sent') == []
 
 
 def test_scanned_history_with_skipped_mail_is_not_labelled_complete(mail_app):

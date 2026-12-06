@@ -34,6 +34,11 @@ MAX_IMAP_BYTES = 25 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 FETCH_CHUNK_BYTES = 1024 * 1024
 _FETCH_AUTH_CODES = {'AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED', 'PRIVACYREQUIRED', 'NOPERM'}
+_FETCH_RECONNECT_TYPES = {'IMAP4.abort', 'TimeoutError', 'OSError'}
+_FETCH_NO_RECONNECT_CODES = _FETCH_AUTH_CODES | {'LIMIT'}
+_FETCH_RESPONSE_CODES = _FETCH_AUTH_CODES | {
+    'ALERT', 'CLIENTBUG', 'CANNOT', 'LIMIT', 'NONEXISTENT', 'SERVERBUG', 'TOOBIG', 'UNAVAILABLE',
+}
 _worker_stop = threading.Event()
 _worker_thread: threading.Thread | None = None
 _worker_guard = threading.Lock()
@@ -144,6 +149,18 @@ def _logout(client):
             client.logout()
         except Exception:
             pass
+
+
+def _close_failed_fetch_connection(client):
+    """Release an interrupted IMAP session without waiting for a LOGOUT reply."""
+    shutdown = getattr(client, 'shutdown', None)
+    if shutdown is None:
+        _logout(client)
+        return
+    try:
+        shutdown()
+    except OSError:
+        _interrupt_connection(client)
 
 
 def _utf7_encode(text):
@@ -333,12 +350,43 @@ def _uid_fetch(client, uid, query, stage):
         return client.uid('fetch', str(uid), query)
     except (imaplib.IMAP4.error, OSError) as error:
         failure = _failure(error)
-        raise MailFailure(failure.code, failure.message, {'uid': uid, 'stage': stage}) from None
+        detail = {'uid': uid, 'stage': stage}
+        if isinstance(error, imaplib.IMAP4.readonly):
+            detail['transport_error_type'] = 'IMAP4.readonly'
+        elif isinstance(error, imaplib.IMAP4.abort):
+            detail['transport_error_type'] = 'IMAP4.abort'
+            failure = MailFailure('imap_connection_failed', 'Связь с IMAP прервалась во время чтения письма.')
+        elif isinstance(error, imaplib.IMAP4.error):
+            detail['transport_error_type'] = 'IMAP4.error'
+            if str(error).startswith('UID command error: BAD '):
+                detail['imap_status'] = 'BAD'
+        else:
+            detail['transport_error_type'] = ('SSLError' if isinstance(error, ssl.SSLError) else
+                                              'TimeoutError' if isinstance(error, TimeoutError) else 'OSError')
+        # imaplib wraps server replies in exceptions. Keep only a fixed response
+        # code, including auth denials that must not trigger another attempt.
+        codes = re.findall(r'\[([A-Z][A-Z0-9_-]{1,39})\]', str(error)[:1024])
+        if codes:
+            allowed = next((code for code in codes if code in _FETCH_RESPONSE_CODES), 'UNKNOWN')
+            detail['response_code'] = next((code for code in codes if code in _FETCH_AUTH_CODES), allowed)
+        raise MailFailure(failure.code, failure.message, detail) from None
+
+
+def _size_fetch(client, uid):
+    try:
+        return _uid_fetch(client, uid, '(UID RFC822.SIZE)', 'size')
+    except MailFailure as failure:
+        if failure.detail.get('imap_status') != 'BAD' or failure.detail.get('response_code') not in {None, 'CLIENTBUG'}:
+            raise
+        # UID FETCH always includes the message UID in its response. The
+        # single-attribute form still permits the strict size and UID checks.
+        client.response('FETCH')  # Clear any untagged results buffered before BAD.
+        return _uid_fetch(client, uid, 'RFC822.SIZE', 'size')
 
 
 def _fetch(client, uid, heartbeat=None):
     uid = int(uid)
-    result, data = _uid_fetch(client, uid, '(UID RFC822.SIZE)', 'size')
+    result, data = _size_fetch(client, uid)
     if result != 'OK':
         raise _fetch_error(uid, 'size', result, data)
     sizes = []
@@ -476,11 +524,49 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
     run.status, run.started_at, run.finished_at = 'running', run.started_at or utcnow(), None
     run.error, run.error_code, run.has_more = None, None, False
     session.commit()
-    try:
-        client = _connect(config, imap_factory)
+
+    def open_connection():
+        global _worker_client
+        connection = _connect(config, imap_factory)
         if stop_event is not None:
             with _worker_guard:
-                _worker_client = client
+                _worker_client = connection
+        return connection
+
+    reconnected = False
+
+    def fetch_with_reconnect(uid, folder, validity, heartbeat):
+        nonlocal client, reconnected
+        global _worker_client
+
+        try:
+            return _fetch(client, uid, heartbeat=heartbeat)
+        except MailFailure as failure:
+            detail = failure.detail
+            if (kind != 'history' or reconnected or failure.code != 'imap_connection_failed'
+                    or detail.get('transport_error_type') not in _FETCH_RECONNECT_TYPES
+                    or detail.get('imap_status') == 'BAD' or detail.get('response_code') in _FETCH_NO_RECONNECT_CODES):
+                raise
+
+            reconnected = True
+            heartbeat()
+            _close_failed_fetch_connection(client)
+            if stop_event is not None:
+                with _worker_guard:
+                    if _worker_client is client:
+                        _worker_client = None
+            client = None
+            client = open_connection()
+            heartbeat()
+            if _select_folder(client, folder) != validity:
+                raise MailFailure('imap_uidvalidity_changed',
+                    'Идентификаторы писем изменились при повторном подключении. Запустите загрузку истории снова.',
+                    {'uid': uid, 'stage': detail['stage']}) from None
+            heartbeat()
+            return _fetch(client, uid, heartbeat=heartbeat)
+
+    try:
+        client = open_connection()
         control = _control(session, key)
         control.last_connection, control.connection_error = utcnow(), None
         session.commit()
@@ -587,7 +673,7 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                         session.commit()
                     read_failure = None
                     try:
-                        raw, skip_reason = _fetch(client, uid, heartbeat=fetch_heartbeat)
+                        raw, skip_reason = fetch_with_reconnect(uid, folder, validity, fetch_heartbeat)
                         run.fetched += 1
                         consecutive_fetch_failures = 0
                     except MailFailure as failure:

@@ -22,6 +22,11 @@ class FetchScript:
     def __init__(self, responses):
         self.responses = deque(responses)
         self.calls = []
+        self.drained = []
+
+    def response(self, name):
+        self.drained.append(name)
+        return name, [None]
 
     def uid(self, command, uid, query):
         assert command.lower() == 'fetch' and int(uid) == UID
@@ -169,13 +174,14 @@ def test_failed_read_contains_safe_stage_uid_status_but_not_server_raw_text():
     assert 'example.com' not in str(error) and 'sensitive-token' not in str(error)
 
 
-@pytest.mark.parametrize(('stage', 'exception', 'code'), [
-    ('size', imaplib.IMAP4.error, 'imap_protocol_failed'),
-    ('body', imaplib.IMAP4.abort, 'imap_protocol_failed'),
-    ('body_partial', TimeoutError, 'imap_connection_failed'),
-    ('body_partial', ssl.SSLError, 'imap_tls_failed'),
+@pytest.mark.parametrize(('stage', 'exception', 'code', 'transport'), [
+    ('size', imaplib.IMAP4.error, 'imap_protocol_failed', 'IMAP4.error'),
+    ('body', imaplib.IMAP4.abort, 'imap_connection_failed', 'IMAP4.abort'),
+    ('body', imaplib.IMAP4.readonly, 'imap_protocol_failed', 'IMAP4.readonly'),
+    ('body_partial', TimeoutError, 'imap_connection_failed', 'TimeoutError'),
+    ('body_partial', ssl.SSLError, 'imap_tls_failed', 'SSLError'),
 ])
-def test_imaplib_exceptions_keep_fetch_stage_and_uid(stage, exception, code):
+def test_imaplib_exceptions_keep_fetch_stage_and_uid(stage, exception, code, transport):
     private_response = 'Mailbox rejected command for private@example.invalid'
     responses = []
     if stage != 'size':
@@ -188,9 +194,38 @@ def test_imaplib_exceptions_keep_fetch_stage_and_uid(stage, exception, code):
         mail_sync._fetch(script, UID)
 
     assert caught.value.code == code
-    assert caught.value.detail == {'uid': UID, 'stage': stage}
+    assert caught.value.detail == {'uid': UID, 'stage': stage, 'transport_error_type': transport}
     assert private_response not in str(caught.value)
     assert len(script.calls) == len(responses) + 1
+
+
+def test_tagged_size_bad_retries_single_attribute_and_verifies_same_uid():
+    raw = make_eml('<metadata-fallback@tests.invalid>')
+    bad = imaplib.IMAP4.error("UID command error: BAD [b'[CLIENTBUG] synthetic command rejection']")
+    script = FetchScript([bad, size_response(len(raw)), body_response(raw)])
+    assert mail_sync._fetch(script, UID) == (raw, None)
+    assert script.calls == ['(UID RFC822.SIZE)', 'RFC822.SIZE', '(UID RFC822.SIZE BODY.PEEK[])']
+    assert script.drained == ['FETCH']
+
+    wrong_uid = FetchScript([bad, size_response(len(raw), uid=999)])
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._fetch(wrong_uid, UID)
+    assert caught.value.code == 'imap_size_missing'
+    assert wrong_uid.calls == ['(UID RFC822.SIZE)', 'RFC822.SIZE']
+
+
+@pytest.mark.parametrize('code', ['NOPERM', 'LIMIT', 'PRIVATE_UNRECOGNIZED_TAG'])
+def test_tagged_size_bad_with_other_response_code_does_not_retry(code):
+    private = 'private@example.invalid'
+    error = imaplib.IMAP4.error(f"UID command error: BAD [b'[{code}] {private}']")
+    script = FetchScript([error])
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._fetch(script, UID)
+    detail = caught.value.detail
+    assert detail['imap_status'] == 'BAD'
+    assert detail['response_code'] == (code if code != 'PRIVATE_UNRECOGNIZED_TAG' else 'UNKNOWN')
+    assert private not in str(caught.value)
+    assert script.calls == ['(UID RFC822.SIZE)'] and not script.drained
 
 
 @pytest.mark.parametrize('result,data', [
