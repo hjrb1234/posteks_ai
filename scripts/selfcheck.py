@@ -238,9 +238,13 @@ def probe_integrations(models, *, check_model):
                     'unavailable': ('fail', 'Вызов инструмента веб-поиска завершился ошибкой.'),
                 }
                 outcome, message = details.get(status, ('fail', 'Приложение не дошло до вызова веб-поиска.'))
+                resolution = 'Проверьте доступ модели к веб-поиску и разрешённые домены.'
+                if diagnostic.get('web_lookup_error') == 'provider_request_rejected':
+                    message = 'Провайдер отклонил запрос веб-поиска. Результат генерации показан в проверке OpenAI.'
+                    resolution = 'Передайте support_report.json. Код и параметр отказа, если их вернул API, указаны в технических сведениях.'
                 checks.append(result('web.lookup', outcome, 'Веб-поиск', message,
                     {'http_status': row['http_status'], **diagnostic},
-                    '' if outcome == 'pass' else 'Проверьте доступ модели к веб-поиску и разрешённые домены.'))
+                    '' if outcome == 'pass' else resolution))
             else:
                 checks.append(result('web.lookup', 'skipped', 'Веб-поиск',
                     'Веб-поиск отключён или список разрешённых доменов пуст.',

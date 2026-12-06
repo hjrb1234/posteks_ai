@@ -63,9 +63,12 @@ class ProviderResponseFailure(ValueError):
 _API_CODES = {'insufficient_quota', 'rate_limit_exceeded', 'invalid_api_key', 'model_not_found',
     'invalid_json_schema', 'unsupported_parameter', 'unsupported_value', 'invalid_value',
     'context_length_exceeded', 'invalid_request_error', 'permission_denied', 'server_error',
-    'invalid_prompt', 'content_filter', 'authentication_error'}
+    'invalid_prompt', 'content_filter', 'authentication_error', 'missing_required_parameter',
+    'unknown_parameter', 'unsupported_model', 'invalid_tool'}
 _API_PARAMS = {'model', 'input', 'instructions', 'text', 'text.format', 'text.format.schema',
-    'max_output_tokens', 'temperature', 'top_p', 'reasoning', 'reasoning.effort', 'tools', 'store'}
+    'max_output_tokens', 'temperature', 'top_p', 'reasoning', 'reasoning.effort', 'store',
+    'tool_choice', 'max_tool_calls', 'include', 'include.0', 'tools', 'tools.0', 'tools.0.type',
+    'tools.0.filters', 'tools.0.filters.allowed_domains', 'tools.0.search_context_size'}
 _EXCEPTION_NAMES = {'AuthenticationError', 'RateLimitError', 'APIConnectionError', 'APITimeoutError',
     'NotFoundError', 'BadRequestError', 'PermissionDeniedError', 'InternalServerError', 'APIStatusError',
     'ValidationError', 'JSONDecodeError', 'TimeoutError', 'ConnectionError', 'OSError', 'ValueError',
@@ -114,8 +117,10 @@ def provider_failure(exc, stage='unknown'):
     api_param = body.get('param') if isinstance(body, dict) else None
     if isinstance(api_code, str) and api_code in _API_CODES:
         details['provider_error_code'] = api_code
-    if isinstance(api_param, str) and api_param in _API_PARAMS:
-        details['provider_error_param'] = api_param
+    if isinstance(api_param, str):
+        normalized_param = api_param.replace('[0]', '.0')
+        if normalized_param in _API_PARAMS:
+            details['provider_error_param'] = normalized_param
     cause = getattr(exc, '__cause__', None)
     transport = type(cause).__name__ if cause is not None else None
     if transport in {'ConnectError', 'ConnectTimeout', 'ReadTimeout', 'ProxyError', 'SSLError', 'TimeoutException'}:
@@ -143,7 +148,8 @@ def provider_failure(exc, stage='unknown'):
     if name == 'PermissionDeniedError':
         return 'model_access_denied', 'OpenAI запретил запрос для этого проекта или ключа. Проверьте доступ к модели и Responses API.', {**details, 'failure_kind': 'permission'}
     if name == 'BadRequestError':
-        suffix = f' Параметр: {api_param}.' if isinstance(api_param, str) and api_param in _API_PARAMS else ''
+        safe_param = details.get('provider_error_param')
+        suffix = f' Параметр: {safe_param}.' if safe_param else ''
         return 'provider_request_rejected', 'OpenAI отклонил формат или параметры запроса.' + suffix + ' Запустите проверку ИИ и передайте безопасный отчёт.', {**details, 'failure_kind': 'request_rejected'}
     if name in {'InternalServerError', 'APIStatusError'}:
         return 'provider_service_error', 'Сервис OpenAI вернул ошибку. Сохраните код запроса из отчёта и повторите позже.', {**details, 'failure_kind': 'service_error'}
@@ -409,7 +415,8 @@ def generate_plan(session: Session, context: dict, selected_model: str | None = 
                         web_status = 'found'
             except Exception as exc:
                 session.rollback()
-                diagnostic['web_lookup_error'] = provider_failure(exc, 'web_lookup')[0]
+                code, _, details = provider_failure(exc, 'web_lookup')
+                diagnostic.update(web_lookup_error=code, web_lookup_diagnostics=details)
             diagnostic['web_lookup_status'] = web_status
             if web_status != 'found':
                 status_payload = json.dumps(dict(payload_data, web_lookup_status=web_status), ensure_ascii=False)

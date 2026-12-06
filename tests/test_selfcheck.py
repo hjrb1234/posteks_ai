@@ -112,7 +112,7 @@ def test_output_token_limit_is_configurable_and_bounded(monkeypatch):
         Settings()
 
 
-def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False, web_output=()):
+def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False, web_output=(), web_error=None):
     """Exercise the live orchestration branch without calling a real provider.
 
     The stub exists only in this test. Returned text is deliberately labelled
@@ -130,6 +130,8 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
         def create(self, **kwargs):
             requests.append(kwargs)
             if kwargs.get('tools'):
+                if web_error:
+                    raise web_error
                 return SimpleNamespace(status='completed', id='resp_TEST_WEB', output=web_output,
                     usage=SimpleNamespace(input_tokens=10, output_tokens=20))
             direct = isinstance(kwargs['input'], list)
@@ -161,16 +163,24 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
     return requests
 
 
-@pytest.mark.parametrize(('web_hit', 'web_status'), [(True, 'pass'), (False, 'warn')])
+@pytest.mark.parametrize(('web_result', 'web_status'), [('found', 'pass'), ('empty', 'warn'), ('rejected', 'fail')])
 def test_short_integration_report_runs_web_and_imap_without_working_db(
-        env, tmp_path, monkeypatch, capsys, web_hit, web_status):
+        env, tmp_path, monkeypatch, capsys, web_result, web_status):
+    import httpx
+    from openai import BadRequestError
     from scripts import selfcheck_imap
     from server import web_sources
 
     url = 'https://veichi.com/manuals/sd700'
     web_output = [{'type': 'web_search_call', 'status': 'completed',
-                   'action': {'sources': [{'url': url}]}}] if web_hit else []
-    requests = install_sdk_stub(monkeypatch, web_output=web_output)
+                   'action': {'sources': [{'url': url}]}}] if web_result == 'found' else []
+    web_error = None
+    if web_result == 'rejected':
+        response = httpx.Response(400, request=httpx.Request('POST', 'https://api.openai.com/v1/responses'),
+                                  headers={'x-request-id': 'req_TEST_WEB_REJECTED'})
+        web_error = BadRequestError('PRIVATE_ERROR_SENTINEL', response=response,
+                                    body={'code': 'unsupported_parameter', 'param': 'tools[0].filters'})
+    requests = install_sdk_stub(monkeypatch, web_output=web_output, web_error=web_error)
     monkeypatch.setattr(settings, 'web_search_enabled', True)
     monkeypatch.setattr(settings, 'web_search_domains', 'veichi.com')
     monkeypatch.setattr(settings, 'database_url', 'sqlite:///' + str(tmp_path / 'absent.db'))
@@ -194,6 +204,16 @@ def test_short_integration_report_runs_web_and_imap_without_working_db(
     assert checks['mail.connection']['status'] == 'fail' and imap_modes == [settings.app_mode]
     assert checks['model.connection']['status'] == 'pass'
     assert checks['web.lookup']['status'] == web_status
+    if web_result == 'rejected':
+        evidence = checks['web.lookup']['evidence']
+        assert evidence['http_status'] == 200 and evidence['stage'] == 'completed'
+        assert evidence['web_lookup_error'] == 'provider_request_rejected'
+        assert evidence['web_lookup_diagnostics'] == {
+            'stage': 'web_lookup', 'exception_type': 'BadRequestError', 'http_status': 400,
+            'provider_request_id': 'req_TEST_WEB_REJECTED', 'provider_error_code': 'unsupported_parameter',
+            'provider_error_param': 'tools.0.filters', 'failure_kind': 'request_rejected',
+        }
+        assert 'PRIVATE_ERROR_SENTINEL' not in json.dumps(report)
     assert 'mail.live' not in checks
     assert len(requests) == report['metadata']['provider_calls_started'] == 3
     assert requests[1]['input'] == 'VEICHI SD700 operation manual'

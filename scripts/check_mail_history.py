@@ -42,6 +42,9 @@ _KNOWN_ERRORS = {
 _SAFE_STAGES = {'size', 'body', 'body_partial', 'body_integrity'}
 _SAFE_RESPONSE_CODES = {'AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED', 'PRIVACYREQUIRED',
                         'NOPERM', 'LIMIT', 'TOOBIG', 'UNAVAILABLE', 'SERVERBUG', 'NONEXISTENT', 'CANNOT'}
+_HISTORY_ERROR_CODES = _KNOWN_ERRORS.keys() | {
+    'imap_repeated_fetch_failed', 'invalid_folder', 'mail_lease_lost', 'mail_processing_failed',
+}
 
 
 def _record(identifier, status, title, details, evidence=None, resolution=''):
@@ -69,6 +72,28 @@ def _kind(value):
     return value if value in {'inbox', 'sent'} else 'other'
 
 
+def _history_failure_evidence(current, history):
+    run = next((row for row in current['recent_runs'] if row['id'] == history['run_id']), None)
+    failed_folders = [folder for folder in history['folders']
+                      if isinstance(folder, dict) and folder.get('status') == 'failed']
+    if run is not None:
+        code = run.get('error_code')
+    else:
+        # Older history runs may fall outside recent_runs while retaining folder progress.
+        code = failed_folders[0].get('error_code') if len(failed_folders) == 1 else None
+    if not isinstance(code, str) or code not in _HISTORY_ERROR_CODES:
+        return {}
+    evidence = {'code': code}
+    for folder in failed_folders:
+        detail = folder.get('failure_detail')
+        if folder.get('error_code') == code and isinstance(detail, dict):
+            stage = detail.get('stage')
+            if isinstance(stage, str) and stage in _SAFE_STAGES:
+                evidence['stage'] = stage
+                break
+    return evidence
+
+
 def _local_history(session):
     """Use existing read-only status DTO; deliberately never call _control()."""
     current = mail_sync.get_mail_status(session)
@@ -85,6 +110,8 @@ def _local_history(session):
                 'remaining_in_search': history.get('remaining', 0),
                 'unresolved_gaps': history.get('unresolved_skips', 0), 'folders': folders,
                 'full_live_coverage_verified': False}
+    if history['status'] == 'failed':
+        evidence.update(_history_failure_evidence(current, history))
     if locally_completed:
         return _record('mail.history', 'pass', 'История почты в локальной базе',
             'Журнал показывает завершённый импорт не менее года для входящих и отправленных. '

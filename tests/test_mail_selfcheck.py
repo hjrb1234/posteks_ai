@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 
 from scripts.check_mail_history import check_mail_history
+from scripts.selfcheck_report import safe_support_payload
 from server import mail_sync, workflows
 from server.config import settings
 from server.db import Base
@@ -228,6 +229,43 @@ def test_local_report_requires_both_completed_folders_and_does_not_write_control
     report = check_mail_history(mailbox)
     assert by_id(report, 'mail.history')['status'] == 'pass'
     assert by_id(report, 'mail.history')['evidence']['full_live_coverage_verified'] is False
+    unchanged_business_tables(mailbox)
+
+
+@pytest.mark.parametrize(('newer_runs', 'error_code', 'stage', 'expected'), [
+    (1, 'imap_repeated_fetch_failed', 'body_partial',
+     {'code': 'imap_repeated_fetch_failed', 'stage': 'body_partial'}),
+    (20, 'imap_fetch_failed', 'size', {'code': 'imap_fetch_failed', 'stage': 'size'}),
+    (0, 'imap_fetch_failed', PRIVATE_PASSWORD, {'code': 'imap_fetch_failed'}),
+    (0, PRIVATE_PASSWORD, 'body', {}),
+])
+def test_local_report_includes_only_allowlisted_failure_details_of_history_run(
+    mailbox, newer_runs, error_code, stage, expected,
+):
+    key = mail_sync.account_key()
+    history = MailSyncRun(account_key=key, kind='history', status='failed', errors=1,
+                          error_code=error_code, error=PRIVATE_BODY, progress=[{
+                              'folder': 'private-folder-name',
+                              'status': 'failed',
+                              'error_code': error_code,
+                              'error': PRIVATE_ADDRESS,
+                              'failure_detail': {'stage': stage, 'password': PRIVATE_PASSWORD},
+                              'remaining_in_search': 1441,
+                          }])
+    mailbox.add(history)
+    mailbox.flush()
+    mailbox.add_all(MailSyncRun(account_key=key, kind='new', status='failed',
+                                error_code='imap_connection_failed') for _ in range(newer_runs))
+    mailbox.commit()
+
+    report = safe_support_payload(check_mail_history(mailbox), {})
+    record = by_id(report['checks'], 'mail.history')
+    assert record['status'] == 'warn'
+    assert record['evidence']['history_run_id'] == history.id
+    assert record['evidence']['remaining_in_search'] == 1441
+    assert {key: value for key, value in record['evidence'].items() if key in {'code', 'stage'}} == expected
+    encoded = json.dumps(report)
+    assert all(value not in encoded for value in (PRIVATE_PASSWORD, PRIVATE_BODY, PRIVATE_ADDRESS, 'private-folder-name'))
     unchanged_business_tables(mailbox)
 
 
