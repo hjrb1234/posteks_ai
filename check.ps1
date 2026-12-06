@@ -1,6 +1,6 @@
 ﻿param([switch]$Offline, [switch]$NoOpen, [switch]$Live)
 $ErrorActionPreference = 'Stop'
-Set-Location $PSScriptRoot
+Set-Location -LiteralPath $PSScriptRoot
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $env:PYTHONUTF8 = '1'
 if ($Offline -and $Live) {
@@ -13,25 +13,28 @@ if (!(Test-Path -LiteralPath $Python)) {
     exit 1
 }
 $Reports = Join-Path $PSScriptRoot 'reports'
-$Latest = Join-Path $Reports 'LATEST_REPORT.txt'
-$Previous = ''
-if (Test-Path -LiteralPath $Latest) { $Previous = ([string](Get-Content -LiteralPath $Latest -Raw -Encoding UTF8)).Trim() }
 $CheckArgs = @('-m', 'scripts.selfcheck')
-if ($Live) {
-    Write-Host 'До 20 запросов к OpenAI на тестовых данных. Используется ваш локальный ключ и расходуется квота.'
-    $CheckArgs += @('--live', '--synthetic-only')
+if ($Offline) {
+    Write-Host 'Проверка выполняется локально.'
 } else {
-    Write-Host 'Проверка выполняется локально. Для проверки с запросами к OpenAI запустите .\check.bat -Live.'
+    $CheckArgs += '--integrations'
+    if ($Live) {
+        $CheckArgs += '--live'
+        Write-Host 'Расширенная проверка. До 20 запросов к OpenAI на тестовых данных.'
+    } else {
+        Write-Host 'Проверка OpenAI, веб-поиска и IMAP. До 4 запросов к OpenAI на тестовых данных.'
+    }
+    Write-Host 'OpenAI использует квоту локального ключа. IMAP открывает папку только для чтения.'
 }
 Write-Host 'Проверка может занять несколько минут. Окно start.bat можно оставить открытым.'
+$Current = ''
 & $Python @CheckArgs | ForEach-Object {
-    if ($_ -notmatch '^(Отчёт|Для поддержки): ') { $_ }
+    if ($_ -match '^Отчёт: (.+)$') { $Current = $Matches[1] }
+    elseif ($_ -notmatch '^Для поддержки: ') { $_ }
 }
 $CheckExit = $LASTEXITCODE
-$Current = ''
-if (Test-Path -LiteralPath $Latest) { $Current = ([string](Get-Content -LiteralPath $Latest -Raw -Encoding UTF8)).Trim() }
 $ReportDirectory = if ($Current) { Split-Path -Parent $Current } else { '' }
-if ($Current -and $Current -ne $Previous -and (Split-Path -Leaf $Current) -eq 'REPORT.html' -and
+if ($Current -and (Split-Path -Leaf $Current) -eq 'REPORT.html' -and
     (Split-Path -Parent $ReportDirectory) -eq $Reports -and (Test-Path -LiteralPath $Current -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $ReportDirectory 'support_report.json') -PathType Leaf)) {
     $RelativeDirectory = Join-Path 'reports' (Split-Path -Leaf $ReportDirectory)

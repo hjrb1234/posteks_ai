@@ -112,7 +112,7 @@ def test_output_token_limit_is_configurable_and_bounded(monkeypatch):
         Settings()
 
 
-def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False):
+def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_application=False, web_output=()):
     """Exercise the live orchestration branch without calling a real provider.
 
     The stub exists only in this test. Returned text is deliberately labelled
@@ -129,6 +129,9 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
 
         def create(self, **kwargs):
             requests.append(kwargs)
+            if kwargs.get('tools'):
+                return SimpleNamespace(status='completed', id='resp_TEST_WEB', output=web_output,
+                    usage=SimpleNamespace(input_tokens=10, output_tokens=20))
             direct = isinstance(kwargs['input'], list)
             if direct:
                 output = 'TEST direct reply ' + str(len(requests))
@@ -156,6 +159,47 @@ def install_sdk_stub(monkeypatch, *, incomplete_direct=False, invalid_applicatio
     monkeypatch.setattr(settings, 'openai_api_key', 'TEST_NOT_A_REAL_KEY')
     monkeypatch.setattr(openai, 'OpenAI', StubOpenAI)
     return requests
+
+
+@pytest.mark.parametrize(('web_hit', 'web_status'), [(True, 'pass'), (False, 'warn')])
+def test_short_integration_report_runs_web_and_imap_without_working_db(
+        env, tmp_path, monkeypatch, capsys, web_hit, web_status):
+    from scripts import selfcheck_imap
+    from server import web_sources
+
+    url = 'https://veichi.com/manuals/sd700'
+    web_output = [{'type': 'web_search_call', 'status': 'completed',
+                   'action': {'sources': [{'url': url}]}}] if web_hit else []
+    requests = install_sdk_stub(monkeypatch, web_output=web_output)
+    monkeypatch.setattr(settings, 'web_search_enabled', True)
+    monkeypatch.setattr(settings, 'web_search_domains', 'veichi.com')
+    monkeypatch.setattr(settings, 'database_url', 'sqlite:///' + str(tmp_path / 'absent.db'))
+    monkeypatch.setattr(web_sources, '_get_document',
+                        lambda _client, link, *args: (link, 'VEICHI SD700 operation manual'))
+    imap_modes = []
+
+    def imap_check(mode):
+        imap_modes.append(mode)
+        return selfcheck.result('mail.connection', 'fail', 'IMAP', 'Тестовый отказ входа.')
+
+    monkeypatch.setattr(selfcheck_imap, 'check_imap', imap_check)
+    output = tmp_path / 'reports'
+    assert selfcheck.main(['--integrations', '--output', str(output)]) == 1
+    reports = list(output.glob('*/REPORT.html'))
+    assert len(reports) == 1
+    assert capsys.readouterr().out.splitlines().count(f'Отчёт: {reports[0]}') == 1
+    report = json.loads((reports[0].parent / 'support_report.json').read_text(encoding='utf-8'))
+    checks = {row['id']: row for row in report['checks']}
+    assert checks['database.read']['status'] == 'fail'
+    assert checks['mail.connection']['status'] == 'fail' and imap_modes == [settings.app_mode]
+    assert checks['model.connection']['status'] == 'pass'
+    assert checks['web.lookup']['status'] == web_status
+    assert 'mail.live' not in checks
+    assert len(requests) == report['metadata']['provider_calls_started'] == 3
+    assert requests[1]['input'] == 'VEICHI SD700 operation manual'
+    assert requests[1]['tools'][0]['filters'] == {'allowed_domains': ['veichi.com']}
+    assert all(request['store'] is False for request in requests)
+    assert not (tmp_path / 'absent.db').exists()
 
 
 def test_live_branch_via_sdk_stub_exercises_all_routes_and_context_without_network(env, monkeypatch):

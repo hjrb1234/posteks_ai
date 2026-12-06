@@ -1,6 +1,6 @@
 """One-click local diagnostics. Working data is read, never migrated or imported.
 
-Live mode uses the real configured provider and read-only IMAP sampling. File
+Integration probes use the configured provider and read-only IMAP. File
 uploads and conversations run through actual routes in a disposable database.
 Reports distinguish a returned answer, a deterministic check and a skipped test;
 they are not an engineering certification of generated recommendations.
@@ -26,6 +26,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 CUSTOMER_SYMPTOM = ('Периодически привод останавливается после захвата брикетов. Как будто чего-то ждёт. '
     'После ручного перемещения и сброса запуска машина снова работает. Какие сведения нужны для безопасной диагностики?')
+WEB_PROBE = 'Veichi SD700. Где найти официальное руководство по эксплуатации этой модели?'
 
 
 def result(identifier, status, title, details, evidence=None, resolution=''):
@@ -197,6 +198,56 @@ def application_turns(client, recorder, name, messages):
     return rows
 
 
+def probe_integrations(models, *, check_model):
+    """Use separate synthetic chats so plain generation and web lookup have separate outcomes."""
+    import openai
+    from server.config import settings
+    from server.web_sources import official_domains
+    from scripts.dialogue_diagnostics import ProviderRecorder, isolated_application
+
+    checks = []
+    recorder = ProviderRecorder(live=True, limit=4 if check_model else 3)
+    if not settings.openai_api_key:
+        if check_model:
+            checks.append(result('model.connection', 'skipped', 'OpenAI', 'Ключ OpenAI отсутствует.',
+                                 {'code': 'missing_openai_key'}))
+        checks.append(result('web.lookup', 'skipped', 'Веб-поиск', 'Ключ OpenAI отсутствует.',
+                             {'code': 'missing_openai_key'}))
+        return checks, recorder
+
+    web_enabled = settings.web_search_enabled and bool(official_domains())
+    with patch.object(openai, 'OpenAI', recorder.wrap_constructor(openai.OpenAI)):
+        with isolated_application(live=True, recorder=recorder, configured_models=models) as (client, _):
+            if check_model:
+                row, = application_turns(client, recorder, 'connection', ['Здравствуйте!'])
+                passed = (row['http_status'] == 200 and row['engine'] == 'openai'
+                          and bool(row['provider_response_id'] and row['response']))
+                checks.append(result('model.connection', 'pass' if passed else 'fail', 'OpenAI',
+                    'Приложение приняло ответ модели на тестовую реплику.' if passed
+                    else 'Приложение не получило пригодный ответ OpenAI на тестовую реплику.',
+                    {'http_status': row['http_status'], **(row['provider_diagnostics'] or {})},
+                    '' if passed else 'Проверьте код и этап ошибки в технических сведениях.'))
+            if web_enabled:
+                row, = application_turns(client, recorder, 'web', [WEB_PROBE])
+                diagnostic = row['provider_diagnostics'] or {}
+                status = diagnostic.get('web_lookup_status')
+                details = {
+                    'found': ('pass', 'Приложение прочитало подходящую выдержку с разрешённого официального сайта.'),
+                    'not_found': ('warn', 'Поиск выполнен. Подходящую выдержку с разрешённого сайта получить не удалось.'),
+                    'context_limit': ('warn', 'Официальный источник прочитан, но его выдержка не поместилась в контекст модели.'),
+                    'unavailable': ('fail', 'Вызов инструмента веб-поиска завершился ошибкой.'),
+                }
+                outcome, message = details.get(status, ('fail', 'Приложение не дошло до вызова веб-поиска.'))
+                checks.append(result('web.lookup', outcome, 'Веб-поиск', message,
+                    {'http_status': row['http_status'], **diagnostic},
+                    '' if outcome == 'pass' else 'Проверьте доступ модели к веб-поиску и разрешённые домены.'))
+            else:
+                checks.append(result('web.lookup', 'skipped', 'Веб-поиск',
+                    'Веб-поиск отключён или список разрешённых доменов пуст.',
+                    resolution='Проверьте POSTEKS_WEB_SEARCH_ENABLED и POSTEKS_WEB_SEARCH_DOMAINS.'))
+    return checks, recorder
+
+
 def negative_route_checks(client, factory):
     """Expected failures and inert archive commands, all in the disposable DB."""
     from server.models import User
@@ -234,9 +285,7 @@ def negative_route_checks(client, factory):
     return checks
 
 
-def exercise_application(models, material, *, live, max_calls=20):
-    from server import ai
-    from server.config import settings
+def exercise_application(models, material, *, live, max_calls=20, report_live_skip=True):
     from scripts.dialogue_diagnostics import ProviderRecorder, isolated_application, install_material, BASIC_TURNS, run_direct
     from sqlalchemy import select
     from server.models import KnowledgeChunk
@@ -279,8 +328,9 @@ def exercise_application(models, material, *, live, max_calls=20):
                 {'source_count': len(found)}, '' if found else 'Проверьте распознанный текст и точную модель документа.'))
             private['material']=uploaded
             if not live:
-                checks.append(result('model.live', 'skipped', 'Настоящая модель', 'Внешние вызовы отключены или ключ отсутствует.',
-                    resolution='Для проверки модели запустите check.bat -Live с настроенным локальным .env.'))
+                if report_live_skip:
+                    checks.append(result('model.live', 'skipped', 'Настоящая модель', 'Внешние вызовы отключены или ключ отсутствует.',
+                        resolution='Запустите check.bat с настроенным локальным .env.'))
                 return checks, private, recorder
             # Compare the same short conversation without corporate retrieval.
             direct=run_direct([('basic', list(BASIC_TURNS))], recorder, model=models['main'], configured=True)
@@ -343,7 +393,9 @@ def exercise_application(models, material, *, live, max_calls=20):
 
 
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='Проверка POSTEKS: модель, файлы и история почты; без изменения рабочей базы.')
+    parser=argparse.ArgumentParser(description='Проверка POSTEKS: OpenAI, веб-поиск, IMAP и локальные файлы.')
+    parser.add_argument('--integrations', action='store_true',
+        help='Проверить OpenAI и веб-поиск на тестовых данных, открыть папку IMAP только для чтения.')
     parser.add_argument('--live', action='store_true', help='Реальные ограниченные вызовы OpenAI из локального .env.')
     parser.add_argument('--synthetic-only', action='store_true',
         help='Использовать искусственный документ в тестовом чате; рабочие документы проверяются только локально.')
@@ -351,56 +403,89 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, default=ROOT/'reports')
     args=parser.parse_args(argv)
     from scripts.selfcheck_report import write_reports
-    checks, private, metadata = [], {}, {'created_at': datetime.now(timezone.utc).isoformat(), 'live_requested': args.live}
+    checks, private, metadata = [], {}, {'created_at': datetime.now(timezone.utc).isoformat(),
+                                         'live_requested': args.live or args.integrations}
     stage='configuration'
     def add(items):
         checks.extend(items)
         for item in items:
             print(f"[{item['status'].upper()}] {item['title']}", flush=True)
     try:
-        from server import main as application, ai
-        from server.config import settings
+        from sqlalchemy.exc import SQLAlchemyError
+        from server import ai
+        from server.config import effective_mode, settings
         from server.models import AppSetting
+        from scripts.check_mail_history import check_mail_history
         metadata.update(python_version=__import__('platform').python_version(), max_output_tokens=settings.max_ai_output_tokens,
             key_configured=bool(settings.openai_api_key))
         try: metadata['openai_sdk_version']=version('openai')
         except PackageNotFoundError: metadata['openai_sdk_version']='missing'
+        models = {'main': settings.openai_model, 'fast': settings.openai_fast_model,
+                  'vision': settings.openai_vision_model, 'audio': settings.openai_audio_model,
+                  'embedding': settings.openai_embedding_model}
+        model_origin, mode, material = 'env_defaults', settings.app_mode, None
+        stage = 'local_files_and_index'
+        try:
+            with working_database() as session:
+                if session is not None:
+                    mode = effective_mode(session)
+                    models = ai.model_config(session)
+                    if session.get(AppSetting, 'models'):
+                        model_origin = 'saved_settings'
+                local, material = local_checks(session)
+                add(local)
+                if session is None:
+                    add([result('mail.history', 'skipped', 'История почты',
+                                'Рабочая база недоступна для проверки контрольных точек.')])
+                else:
+                    mail = check_mail_history(session, live=args.mail_sample, sample_limit=2)
+                    add([item for item in mail if item['id'] != 'mail.live' or args.mail_sample or not args.integrations])
+        except (SQLAlchemyError, OSError, ValueError):
+            add([result('local.read', 'fail', 'Локальные данные',
+                        'Не удалось прочитать рабочую базу или файлы. Подключения проверяются отдельно.')])
+
+        if args.synthetic_only or args.integrations:
+            material = None
+        metadata.update(model=models['main'], model_origin=model_origin,
+                        test_material_kind='real' if material else 'synthetic')
+        add([result('model.config', 'pass' if settings.openai_api_key else 'fail' if args.live else 'warn',
+            'Настройки модели', 'Показаны имя действующей модели и наличие ключа, без значения ключа.',
+            {'model': models['main'], 'configured': bool(settings.openai_api_key)},
+            '' if settings.openai_api_key else 'Задайте OPENAI_API_KEY в локальном .env и перезапустите проверку. Ключ в отчёт не входит.')])
+
+        provider_requests = []
+        if args.integrations:
+            stage = 'imap_connection'
+            from scripts.selfcheck_imap import check_imap
+            add([check_imap(mode)])
+            stage = 'provider_integration_probes'
+            integration_checks, integration_recorder = probe_integrations(models, check_model=not args.live)
+            add(integration_checks)
+            provider_requests.extend(integration_recorder.requests)
+        elif not args.live:
+            add([result('web.lookup', 'skipped', 'Веб-поиск', 'Внешняя проверка не запрошена.')])
+
+        private['provider_requests'] = provider_requests
+        stage = 'citation_validation'
         add([check_citation_validation()])
-        stage='working_database'
-        with working_database() as session:
-            models=ai.model_config(session) if session is not None else {
-                'main':settings.openai_model,'fast':settings.openai_fast_model,'vision':settings.openai_vision_model,
-                'audio':settings.openai_audio_model,'embedding':settings.openai_embedding_model}
-            metadata.update(model=models['main'], model_origin='saved_settings' if session is not None and session.get(AppSetting,'models') else 'env_defaults')
-            add([result('model.config', 'pass' if settings.openai_api_key else 'fail' if args.live else 'warn',
-                'Настройки модели', 'Показаны имя действующей модели и наличие ключа, без значения ключа.',
-                {'model':models['main'],'configured':bool(settings.openai_api_key)},
-                '' if settings.openai_api_key else 'Задайте OPENAI_API_KEY в локальном .env и перезапустите проверку. Ключ в отчёт не входит.')])
-            stage='local_files_and_index'
-            local, material=local_checks(session);add(local)
-            if args.synthetic_only:
-                material = None
-            metadata['test_material_kind']='real' if material else 'synthetic'
-            stage='mail_history'
-            from scripts.check_mail_history import check_mail_history
-            if session is not None:
-                add(check_mail_history(session, live=args.mail_sample, sample_limit=2))
-            else:
-                add([result('mail.history','skipped','История почты','Рабочая база недоступна для проверки контрольных точек.')])
         stage='isolated_file_and_model_checks'
-        model_checks, model_private, recorder=exercise_application(models, material,
-            live=args.live and bool(settings.openai_api_key))
+        model_checks, model_private, recorder = exercise_application(models, material,
+            live=args.live and bool(settings.openai_api_key),
+            max_calls=20 - sum(r.get('provider_call_started') is True for r in provider_requests),
+            report_live_skip=args.live or not args.integrations)
         add(model_checks);private.update(model_private)
-        private['provider_requests']=recorder.requests
-        metadata.update(provider_calls_started=sum(r.get('provider_call_started') is True for r in recorder.requests),
-            input_tokens=sum(int(r.get('input_tokens') or 0) for r in recorder.requests),
-            output_tokens=sum(int(r.get('output_tokens') or 0) for r in recorder.requests))
+        provider_requests.extend(recorder.requests)
     except KeyboardInterrupt:
         add([result('runner.interrupted','warn','Проверка прервана','Сохранены результаты уже завершённых шагов. Полнота не заявляется.')])
     except Exception as exc:
         add([result('runner.error','fail','Проверка остановилась на внутренней ошибке',
             'Тип и этап ошибки сохранены без содержимого конфиденциальных данных.', {'exception_type':type(exc).__name__, 'stage':stage},
             'Передайте support_report.json. .env, рабочую БД и PRIVATE_details.json отправлять не нужно.')])
+    if 'provider_requests' in private:
+        requests = private['provider_requests']
+        metadata.update(provider_calls_started=sum(r.get('provider_call_started') is True for r in requests),
+            input_tokens=sum(int(r.get('input_tokens') or 0) for r in requests),
+            output_tokens=sum(int(r.get('output_tokens') or 0) for r in requests))
     paths=write_reports(args.output, checks, metadata, private_details=private)
     print('Отчёт: '+paths['html'], flush=True)
     print('Для поддержки: '+paths['support'], flush=True)
