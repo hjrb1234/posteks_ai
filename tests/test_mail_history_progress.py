@@ -57,28 +57,32 @@ def test_one_year_job_reports_all_batches_duplicates_and_persistent_coverage(mai
     assert status(mail_app)['history']['completed']
 
 
-def test_history_progress_survives_mid_batch_network_failure_and_retry(mail_app):
-    server = MockIMAPServer({uid: make_eml(f'<retry-year-{uid}@tests.invalid>') for uid in [1, 2, 3]})
-    server.fail_once.update({('INBOX', 2), ('INBOX', 3)})
+def test_history_progress_survives_mid_batch_network_failure_and_retry(mail_app, monkeypatch):
+    delays = []
+    monkeypatch.setattr(mail_app.sync, 'sleep', delays.append)
+    server = MockIMAPServer({uid: make_eml(f'<retry-year-{uid}@tests.invalid>') for uid in range(1, 6)})
+    server.fail_once.update(('INBOX', uid) for uid in range(2, 6))
     failed = run_sync(mail_app, server, kind='history', batch_size=100)
     assert failed['status'] == 'failed'
-    assert server.connections == 2  # One reconnect in this batch, not one per UID.
+    assert delays == [5, 15, 30]
+    assert server.connections == 4  # Three reconnects in this batch, shared across UIDs.
     progress = status(mail_app)['history']
-    assert progress['processed'] == 2 and progress['remaining'] == 1
+    assert progress['processed'] == 4 and progress['remaining'] == 1
     inbox_progress = next(folder for folder in progress['folders'] if folder['kind'] == 'inbox')
-    assert inbox_progress['history_last_uid'] == 2
-    assert inbox_progress['failure_detail'] == {'uid': 3, 'stage': 'size', 'transport_error_type': 'OSError'}
+    assert inbox_progress['history_last_uid'] == 4
+    assert inbox_progress['failure_detail'] == {'uid': 5, 'stage': 'size', 'transport_error_type': 'OSError'}
     with mail_app.factory() as session:
         report = safe_support_payload(check_mail_history(session), {})
     summary = next(check['evidence'] for check in report['checks'] if check['id'] == 'mail.history')
     assert (summary['code'], summary['uid'], summary['stage'], summary['folder_kind']) == (
-        'imap_connection_failed', 3, 'size', 'inbox',
+        'imap_connection_failed', 5, 'size', 'inbox',
     )
     assert 'simulated temporary connection loss' not in str(report)
     completed = run_sync(mail_app, server, kind='history', batch_size=100, run_id=failed['id'])
     assert completed['status'] == 'completed' and completed['errors'] == 0
     history = status(mail_app)['history']
-    assert history['completed'] and history['processed'] == 3
+    assert history['completed'] and history['processed'] == 5
+    assert server.fetched_uids() == [1, 2, 3, 4, 5]
     assert history['folders'][0]['failed_attempts'] == 1 or history['folders'][1]['failed_attempts'] == 1
 
 
@@ -115,14 +119,18 @@ class InterruptedSentServer(MockIMAPServer):
         return client
 
 
-def test_history_reconnects_after_imap_abort_and_resumes_same_sent_uid(mail_app):
+def test_history_reconnects_after_imap_abort_and_resumes_same_sent_uid(mail_app, monkeypatch):
     server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'))
     active_clients = []
     server.on_fetch = lambda folder, uid: active_clients.append(mail_app.sync._worker_client)
+    stop = threading.Event()
+    waits = []
+    monkeypatch.setattr(stop, 'wait', waits.append)
 
-    result = run_sync(mail_app, server, kind='history', stop_event=threading.Event())
+    result = run_sync(mail_app, server, kind='history', stop_event=stop)
 
     assert result['status'] == 'completed' and result['imported'] == 2 and result['errors'] == 0
+    assert waits == [5]
     assert server.connections == 2 and server.fetched_uids() == [1]
     assert server.fetched_uids('Sent') == [1434]
     assert [('select', 'Sent', True)] * 2 == [call for call in server.calls if call[:2] == ('select', 'Sent')]
@@ -130,7 +138,8 @@ def test_history_reconnects_after_imap_abort_and_resumes_same_sent_uid(mail_app)
     assert server.aborted_session_closed and mail_app.sync._worker_client is None
 
 
-def test_history_reconnect_rejects_changed_uidvalidity(mail_app):
+def test_history_reconnect_rejects_changed_uidvalidity(mail_app, monkeypatch):
+    monkeypatch.setattr(mail_app.sync, 'sleep', lambda delay: None)
     server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'))
     def change_mailbox_epoch():
         server.validity['Sent'] += 1
@@ -145,8 +154,9 @@ def test_history_reconnect_rejects_changed_uidvalidity(mail_app):
     assert sent['history_last_uid'] == 0 and sent['remaining_in_search'] == 1
 
 
-def test_worker_stops_during_reconnect_before_repeating_fetch(mail_app):
+def test_worker_stops_during_reconnect_before_repeating_fetch(mail_app, monkeypatch):
     stop = threading.Event()
+    monkeypatch.setattr(stop, 'wait', lambda delay: None)
     server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'), before_reconnect=stop.set)
 
     result = run_sync(mail_app, server, kind='history', stop_event=stop)
@@ -154,6 +164,34 @@ def test_worker_stops_during_reconnect_before_repeating_fetch(mail_app):
     assert result['status'] == 'queued' and result['imported'] == 1
     assert server.connections == 2 and server.fetched_uids('Sent') == []
     assert mail_app.sync._worker_client is None
+
+
+def test_worker_stops_during_retry_delay_before_opening_connection(mail_app, monkeypatch):
+    stop = threading.Event()
+    monkeypatch.setattr(stop, 'wait', lambda delay: stop.set())
+    server = InterruptedSentServer(imaplib.IMAP4.abort('synthetic socket loss'))
+
+    result = run_sync(mail_app, server, kind='history', stop_event=stop)
+
+    assert result['status'] == 'queued' and result['imported'] == 1
+    assert server.connections == 1 and server.fetched_uids('Sent') == []
+    assert server.aborted_session_closed and mail_app.sync._worker_client is None
+
+
+def test_history_caps_each_folder_batch_and_keeps_requested_size(mail_app):
+    server = MockIMAPServer(
+        inbox={uid: make_eml(f'<history-in-{uid}@tests.invalid>') for uid in range(1, 27)},
+        sent={uid: make_eml(f'<history-sent-{uid}@tests.invalid>') for uid in range(100, 126)},
+    )
+    first = run_sync(mail_app, server, kind='history', batch_size=100)
+
+    assert first['batch_size'] == 100 and first['imported'] == 50 and first['has_more']
+    assert len(server.fetched_uids()) == len(server.fetched_uids('Sent')) == 25
+    final = run_sync(mail_app, server, kind='history', batch_size=100, run_id=first['id'])
+    assert final['imported'] == 52 and not final['has_more']
+    assert server.fetched_uids() == list(range(1, 27))
+    assert server.fetched_uids('Sent') == list(range(100, 126))
+    assert status(mail_app)['history']['completed']
 
 
 @pytest.mark.parametrize(('error', 'code'), [

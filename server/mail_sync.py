@@ -18,6 +18,7 @@ import re
 import socket
 import ssl
 import threading
+from time import sleep
 import uuid
 from zipfile import ZipFile, BadZipFile
 
@@ -33,6 +34,8 @@ from .mail_models import MailAttachment, MailFolderState, MailRemoteMessage, Mai
 MAX_IMAP_BYTES = 25 * 1024 * 1024
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 FETCH_CHUNK_BYTES = 1024 * 1024
+_HISTORY_BATCH_LIMIT = 25
+_HISTORY_RECONNECT_DELAYS = (5, 15, 30)
 _FETCH_AUTH_CODES = {'AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED', 'PRIVACYREQUIRED', 'NOPERM'}
 _FETCH_RECONNECT_TYPES = {'IMAP4.abort', 'TimeoutError', 'OSError'}
 _FETCH_NO_RECONNECT_CODES = _FETCH_AUTH_CODES | {'LIMIT'}
@@ -533,22 +536,25 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 _worker_client = connection
         return connection
 
-    reconnected = False
+    reconnect_delays = iter(_HISTORY_RECONNECT_DELAYS)
 
     def fetch_with_reconnect(uid, folder, validity, heartbeat):
-        nonlocal client, reconnected
+        nonlocal client
         global _worker_client
 
-        try:
-            return _fetch(client, uid, heartbeat=heartbeat)
-        except MailFailure as failure:
-            detail = failure.detail
-            if (kind != 'history' or reconnected or failure.code != 'imap_connection_failed'
-                    or detail.get('transport_error_type') not in _FETCH_RECONNECT_TYPES
-                    or detail.get('imap_status') == 'BAD' or detail.get('response_code') in _FETCH_NO_RECONNECT_CODES):
-                raise
+        while True:
+            try:
+                return _fetch(client, uid, heartbeat=heartbeat)
+            except MailFailure as failure:
+                detail = failure.detail
+                if (kind != 'history' or failure.code != 'imap_connection_failed'
+                        or detail.get('transport_error_type') not in _FETCH_RECONNECT_TYPES
+                        or detail.get('imap_status') == 'BAD' or detail.get('response_code') in _FETCH_NO_RECONNECT_CODES):
+                    raise
+                delay = next(reconnect_delays, None)
+                if delay is None:
+                    raise
 
-            reconnected = True
             heartbeat()
             _close_failed_fetch_connection(client)
             if stop_event is not None:
@@ -556,6 +562,11 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                     if _worker_client is client:
                         _worker_client = None
             client = None
+            if stop_event is None:
+                sleep(delay)
+            else:
+                stop_event.wait(delay)
+            heartbeat()
             client = open_connection()
             heartbeat()
             if _select_folder(client, folder) != validity:
@@ -563,7 +574,6 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                     'Идентификаторы писем изменились при повторном подключении. Запустите загрузку истории снова.',
                     {'uid': uid, 'stage': detail['stage']}) from None
             heartbeat()
-            return _fetch(client, uid, heartbeat=heartbeat)
 
     try:
         client = open_connection()
@@ -630,7 +640,8 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 if retry_uids:
                     in_period = set(_search(client, 'SINCE ' + _date_criterion(since)))
                     uids = sorted(set(uids) | (retry_uids & in_period))
-            batch, more = uids[:batch_size], len(uids) > batch_size
+            limit = min(batch_size, _HISTORY_BATCH_LIMIT) if kind == 'history' else batch_size
+            batch, more = uids[:limit], len(uids) > limit
             issues = list(previous_progress.get(folder, {}).get('issues', []))[:100]
             prior = previous_progress.get(folder, {})
             # A changed UID epoch invalidates earlier per-run cursor counts.
