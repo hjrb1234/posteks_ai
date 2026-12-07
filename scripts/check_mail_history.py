@@ -39,7 +39,7 @@ _KNOWN_ERRORS = {
     'imap_body_incomplete': 'Содержимое образца письма получено не полностью. Повторите проверку и передайте UID/этап.',
     'selfcheck_time_limit': 'Достигнут предел времени почтовой проверки. Уже полученные результаты сохранены; полный импорт не запускался.',
 }
-_SAFE_STAGES = {'size', 'body', 'body_partial', 'body_integrity'}
+_SAFE_STAGES = {'connect', 'login', 'list', 'select', 'search', 'size', 'body', 'body_partial', 'body_integrity'}
 _SAFE_RESPONSE_CODES = mail_sync._FETCH_RESPONSE_CODES | {'UNKNOWN'}
 _SAFE_FETCH_ERRORS = {'IMAP4.error', 'IMAP4.abort', 'IMAP4.readonly', 'TimeoutError', 'OSError', 'SSLError'}
 _HISTORY_ERROR_CODES = _KNOWN_ERRORS.keys() | {
@@ -79,6 +79,15 @@ def _kind(value):
 
 
 def _history_failure_evidence(current, history):
+    detail = history.get('failure_detail')
+    code = history.get('error_code')
+    if isinstance(detail, dict) and isinstance(code, str) and code in _HISTORY_ERROR_CODES:
+        evidence = _fetch_evidence(detail)
+        if 'stage' in evidence:
+            if detail.get('folder_kind') in ('inbox', 'sent'):
+                evidence['folder_kind'] = detail['folder_kind']
+            return {'code': code, **evidence}
+
     run = next((row for row in current['recent_runs'] if row['id'] == history['run_id']), None)
     failed_folders = [folder for folder in history['folders']
                       if isinstance(folder, dict) and folder.get('status') == 'failed']

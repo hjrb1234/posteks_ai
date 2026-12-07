@@ -194,6 +194,88 @@ def test_history_caps_each_folder_batch_and_keeps_requested_size(mail_app):
     assert status(mail_app)['history']['completed']
 
 
+class BatchSetupFailureServer(MockIMAPServer):
+    def __init__(self, stage):
+        super().__init__(inbox={uid: make_eml(f'<setup-retry-{uid}@tests.invalid>') for uid in range(1, 4)})
+        self.stage = stage
+        self.failures = []
+
+    def factory(self, *args, **kwargs):
+        client = super().factory(*args, **kwargs)
+        if not self.failures:
+            return client
+        error = self.failures.pop(0)
+        if self.stage == 'connect':
+            raise error
+        method = 'uid' if self.stage == 'search' else self.stage
+        operation = getattr(client, method)
+
+        def fail_preparation(*args, **kwargs):
+            if self.stage == 'search' and args[0] != 'search':
+                return operation(*args, **kwargs)
+            raise error
+
+        setattr(client, method, fail_preparation)
+        return client
+
+
+@pytest.mark.parametrize('stage', ['connect', 'login', 'list', 'select', 'search'])
+def test_history_retries_setup_disconnects_at_next_batch_without_duplicates(mail_app, monkeypatch, stage):
+    delays = []
+    monkeypatch.setattr(mail_app.sync, 'sleep', delays.append)
+    server = BatchSetupFailureServer(stage)
+    first = run_sync(mail_app, server, kind='history', batch_size=1)
+    assert first['status'] == 'completed' and first['has_more'] and first['imported'] == 1
+    server.failures = [imaplib.IMAP4.abort('synthetic setup disconnect') for _ in range(2)]
+
+    final = run_sync(mail_app, server, kind='history', batch_size=2, run_id=first['id'])
+
+    assert final['status'] == 'completed' and final['imported'] == 3 and not final['has_more']
+    assert delays == [5, 15] and server.connections == 4
+    assert server.fetched_uids() == [1, 2, 3]
+    assert status(mail_app)['history']['completed']
+
+
+@pytest.mark.parametrize(('stage', 'command', 'folder'), [
+    ('list', 'LIST', None), ('select', 'EXAMINE', 'inbox'), ('search', 'UID', 'inbox'),
+])
+def test_batch_setup_bad_keeps_progress_and_exports_stage_without_uid(mail_app, stage, command, folder):
+    server = BatchSetupFailureServer(stage)
+    first = run_sync(mail_app, server, kind='history', batch_size=1)
+    server.failures = [imaplib.IMAP4.error(
+        f"{command} command error: BAD [b'[CLIENTBUG] private@example.invalid']"
+    )]
+
+    failed = run_sync(mail_app, server, kind='history', batch_size=2, run_id=first['id'])
+
+    assert failed['status'] == 'failed' and failed['error_code'] == 'imap_protocol_failed'
+    assert server.connections == 2 and server.fetched_uids() == [1]
+    assert len(failed['progress']) == 2 and all(part.get('folder') for part in failed['progress'])
+    with mail_app.factory() as session:
+        report = safe_support_payload(check_mail_history(session), {})
+    summary = next(check['evidence'] for check in report['checks'] if check['id'] == 'mail.history')
+    assert summary['code'] == 'imap_protocol_failed' and summary['stage'] == stage
+    assert summary['transport_error_type'] == 'IMAP4.error' and summary['imap_status'] == 'BAD'
+    assert summary['response_code'] == 'CLIENTBUG' and summary.get('folder_kind') == folder
+    assert 'uid' not in summary and 'private@example.invalid' not in str(report)
+    assert summary['remaining_in_search'] == 2 and summary['stored_messages'] == 1
+
+
+def test_history_stops_after_setup_reconnect_budget_is_exhausted(mail_app, monkeypatch):
+    delays = []
+    monkeypatch.setattr(mail_app.sync, 'sleep', delays.append)
+    server = BatchSetupFailureServer('connect')
+    first = run_sync(mail_app, server, kind='history', batch_size=1)
+    server.failures = [imaplib.IMAP4.abort('synthetic setup disconnect') for _ in range(5)]
+
+    failed = run_sync(mail_app, server, kind='history', batch_size=2, run_id=first['id'])
+
+    assert failed['status'] == 'failed' and failed['error_code'] == 'imap_connection_failed'
+    assert delays == [5, 15, 30] and len(server.failures) == 1
+    assert failed['failure_detail'] == {'stage': 'connect', 'transport_error_type': 'IMAP4.abort'}
+    assert failed['imported'] == 1 and server.fetched_uids() == [1]
+
+
 @pytest.mark.parametrize(('error', 'code'), [
     (imaplib.IMAP4.error('Unexpected command response'), 'imap_protocol_failed'),
     (imaplib.IMAP4.abort('[AUTHENTICATIONFAILED] Authentication expired'), 'imap_connection_failed'),

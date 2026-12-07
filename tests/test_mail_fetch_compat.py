@@ -7,6 +7,8 @@ import imaplib
 import re
 import ssl
 import threading
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import select
@@ -16,6 +18,61 @@ from test_mail_sync import mail_app, make_eml, MockIMAPServer, MockIMAPConnectio
 
 
 UID = 73
+
+
+@pytest.mark.parametrize(('error', 'code', 'transport'), [
+    (imaplib.IMAP4.abort('private greeting text'), 'imap_connection_failed', 'IMAP4.abort'),
+    (ssl.SSLError('private greeting text'), 'imap_tls_failed', 'SSLError'),
+])
+def test_imap_greeting_exceptions_have_safe_connect_phase(error, code, transport):
+    config = {'host': 'imap.tests.invalid', 'port': '993', 'username': 'private', 'password': 'private'}
+    factory = Mock(side_effect=error)
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._connect(config, factory)
+    assert caught.value.code == code
+    assert caught.value.detail == {'stage': 'connect', 'transport_error_type': transport}
+    assert 'private greeting text' not in str(caught.value)
+    assert factory.call_args.kwargs['ssl_context'].check_hostname
+
+
+@pytest.mark.parametrize(('error', 'code', 'transport', 'response_code'), [
+    (imaplib.IMAP4.error(b'[AUTHENTICATIONFAILED] private mailbox text'),
+     'imap_authentication_failed', 'IMAP4.error', 'AUTHENTICATIONFAILED'),
+    (imaplib.IMAP4.abort('[LIMIT] private mailbox text'), 'imap_connection_failed', 'IMAP4.abort', 'LIMIT'),
+    (imaplib.IMAP4.error('LOGIN command error: BAD private mailbox text'),
+     'imap_protocol_failed', 'IMAP4.error', None),
+])
+def test_login_rejections_and_disconnected_sessions_are_distinguished(error, code, transport, response_code):
+    config = {'host': 'imap.tests.invalid', 'port': '993', 'username': 'private', 'password': 'private'}
+    client = SimpleNamespace(login=Mock(side_effect=error), logout=Mock(), shutdown=Mock())
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        mail_sync._connect(config, Mock(return_value=client))
+    assert caught.value.code == code
+    detail = caught.value.detail
+    assert (detail['stage'], detail['transport_error_type'], detail.get('response_code')) == (
+        'login', transport, response_code,
+    )
+    assert 'private mailbox text' not in str(caught.value)
+    if transport == 'IMAP4.abort':
+        client.shutdown.assert_called_once_with()
+        client.logout.assert_not_called()
+    else:
+        client.logout.assert_called_once_with()
+
+
+@pytest.mark.parametrize(('stage', 'operation', 'arguments', 'method', 'code'), [
+    ('list', mail_sync.discover_folders, ({'mailbox': 'INBOX'},), 'list', 'imap_folder_list_failed'),
+    ('select', mail_sync._select_folder, ('INBOX',), 'select', 'imap_folder_unavailable'),
+    ('search', mail_sync._search, ('UID 1:*',), 'uid', 'imap_search_failed'),
+])
+def test_non_fetch_command_no_keeps_specific_code_and_safe_evidence(stage, operation, arguments, method, code):
+    command = Mock(return_value=('NO', [b'[PRIVATE_SERVER_DATA] private mailbox text']))
+    with pytest.raises(mail_sync.MailFailure) as caught:
+        operation(SimpleNamespace(**{method: command}), *arguments)
+    assert caught.value.code == code
+    assert caught.value.detail == {'stage': stage, 'imap_status': 'NO', 'response_code': 'UNKNOWN'}
+    if method == 'select':
+        command.assert_called_once_with('"INBOX"', readonly=True)
 
 
 class FetchScript:

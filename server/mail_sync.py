@@ -36,6 +36,8 @@ MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 FETCH_CHUNK_BYTES = 1024 * 1024
 _HISTORY_BATCH_LIMIT = 25
 _HISTORY_RECONNECT_DELAYS = (5, 15, 30)
+_IMAP_SETUP_STAGES = {'connect': 'подключение', 'login': 'вход', 'list': 'список папок',
+                      'select': 'открытие папки', 'search': 'поиск писем'}
 _FETCH_AUTH_CODES = {'AUTHENTICATIONFAILED', 'AUTHORIZATIONFAILED', 'EXPIRED', 'PRIVACYREQUIRED', 'NOPERM'}
 _FETCH_RECONNECT_TYPES = {'IMAP4.abort', 'TimeoutError', 'OSError'}
 _FETCH_NO_RECONNECT_CODES = _FETCH_AUTH_CODES | {'LIMIT'}
@@ -122,6 +124,60 @@ def _failure(error):
     return MailFailure('mail_processing_failed', 'Не удалось обработать письмо или сохранить данные. Контрольная точка сохранена; повторите синхронизацию.')
 
 
+def _imap_failure(error, stage, *, uid=None):
+    failure = _failure(error)
+    detail = {'stage': stage, **failure.detail}
+    if uid is not None:
+        detail['uid'] = uid
+    response = str(error)[:1024]
+    if isinstance(error, imaplib.IMAP4.readonly):
+        detail['transport_error_type'] = 'IMAP4.readonly'
+    elif isinstance(error, imaplib.IMAP4.abort):
+        detail['transport_error_type'] = 'IMAP4.abort'
+        failure = MailFailure('imap_connection_failed', 'Связь с IMAP прервалась во время выполнения команды.')
+    elif isinstance(error, imaplib.IMAP4.error):
+        detail['transport_error_type'] = 'IMAP4.error'
+        if re.match(r'^(?:CAPABILITY|LOGIN|LIST|EXAMINE|SELECT|UID) command error: BAD ', response):
+            detail['imap_status'] = 'BAD'
+    elif isinstance(error, OSError):
+        detail['transport_error_type'] = ('SSLError' if isinstance(error, ssl.SSLError) else
+                                          'TimeoutError' if isinstance(error, TimeoutError) else 'OSError')
+
+    # imaplib can wrap arbitrary response text. Preserve only known protocol codes.
+    codes = re.findall(r'\[([A-Z][A-Z0-9_-]{1,39})\]', response)
+    if codes:
+        known = next((code for code in codes if code in _FETCH_RESPONSE_CODES), 'UNKNOWN')
+        detail['response_code'] = next((code for code in codes if code in _FETCH_NO_RECONNECT_CODES), known)
+    return MailFailure(failure.code, failure.message, detail)
+
+
+def _imap_response_detail(stage, result, data):
+    status = result.decode('ascii', errors='replace') if isinstance(result, bytes) else str(result or '')
+    status = status.upper()
+    detail = {'stage': stage, 'imap_status': status if status in {'OK', 'NO', 'BAD', 'BYE'} else 'UNKNOWN'}
+    for part in data if isinstance(data, (tuple, list)) else (data,):
+        if isinstance(part, bytes):
+            match = re.match(rb'\s*\[([A-Z][A-Z0-9_-]{1,39})\]', part[:1024])
+            if match:
+                code = match.group(1).decode('ascii')
+                detail['response_code'] = code if code in _FETCH_RESPONSE_CODES else 'UNKNOWN'
+                break
+    return detail
+
+
+def _run_imap_command(stage, command, *args, uid=None, **kwargs):
+    try:
+        return command(*args, **kwargs)
+    except (imaplib.IMAP4.error, OSError) as error:
+        raise _imap_failure(error, stage, uid=uid) from None
+
+
+def _login_rejected(detail):
+    return MailFailure('imap_authentication_failed',
+        'Яндекс отклонил вход. Проверьте имя ящика, пароль приложения и разрешение IMAP в настройках Яндекс Почты.',
+        detail)
+
+
 def _connect(config, factory=None):
     try:
         try:
@@ -132,17 +188,22 @@ def _connect(config, factory=None):
             raise MailFailure('invalid_mail_configuration', 'Некорректное имя IMAP-сервера или порт.')
         client = (factory or imaplib.IMAP4_SSL)(config['host'], port, ssl_context=ssl.create_default_context(), timeout=25)
     except Exception as error:
-        raise _failure(error) from None
+        raise _imap_failure(error, 'connect') from None
     try:
-        result, _ = client.login(config['username'], config['password'])
-        if result != 'OK':
-            raise imaplib.IMAP4.error('login rejected')
-    except imaplib.IMAP4.error:
-        _logout(client)
-        raise MailFailure('imap_authentication_failed', 'Яндекс отклонил вход. Проверьте имя ящика, пароль приложения и разрешение IMAP в настройках Яндекс Почты.') from None
+        result, data = client.login(config['username'], config['password'])
     except Exception as error:
+        failure = _imap_failure(error, 'login')
+        transport = failure.detail.get('transport_error_type')
+        if transport in _FETCH_RECONNECT_TYPES:
+            _close_interrupted_connection(client)
+        else:
+            _logout(client)
+        if transport == 'IMAP4.error' and failure.detail.get('imap_status') != 'BAD':
+            raise _login_rejected(failure.detail) from None
+        raise failure from None
+    if result != 'OK':
         _logout(client)
-        raise _failure(error) from None
+        raise _login_rejected(_imap_response_detail('login', result, data))
     return client
 
 
@@ -154,7 +215,7 @@ def _logout(client):
             pass
 
 
-def _close_failed_fetch_connection(client):
+def _close_interrupted_connection(client):
     """Release an interrupted IMAP session without waiting for a LOGOUT reply."""
     shutdown = getattr(client, 'shutdown', None)
     if shutdown is None:
@@ -197,7 +258,7 @@ def _utf7_decode(text):
 
 def _folder_argument(name):
     if not name or len(name) > 512 or any(char in name for char in '\r\n\x00'):
-        raise MailFailure('invalid_folder', 'Некорректное имя почтовой папки.')
+        raise MailFailure('invalid_folder', 'Некорректное имя почтовой папки.', {'stage': 'select'})
     return '"' + _utf7_encode(name).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
@@ -205,9 +266,10 @@ def discover_folders(client, config):
     inbox = config['mailbox']
     if config.get('sent_folder'):
         return [(inbox, 'inbox'), (config['sent_folder'], 'sent')] if config['sent_folder'] != inbox else [(inbox, 'inbox')]
-    result, lines = client.list()
+    result, lines = _run_imap_command('list', client.list)
     if result != 'OK':
-        raise MailFailure('imap_folder_list_failed', 'Не удалось получить список папок. Укажите MAIL_SENT_FOLDER явно.')
+        raise MailFailure('imap_folder_list_failed', 'Не удалось получить список папок. Укажите MAIL_SENT_FOLDER явно.',
+                          _imap_response_detail('list', result, lines))
     candidates = []
     for line in lines or []:
         if not isinstance(line, bytes):
@@ -225,7 +287,8 @@ def discover_folders(client, config):
     sent = next((name for name, special in candidates if special), None)
     sent = sent or next((name for name, _ in candidates if name.casefold() in {'sent', 'sent messages', 'sent items', 'отправленные', 'inbox.sent'}), None)
     if not sent:
-        raise MailFailure('imap_sent_folder_missing', 'Папка «Отправленные» не найдена. Укажите её точное имя в MAIL_SENT_FOLDER; входящая папка не подменяется отправленной.')
+        raise MailFailure('imap_sent_folder_missing', 'Папка «Отправленные» не найдена. Укажите её точное имя в MAIL_SENT_FOLDER; входящая папка не подменяется отправленной.',
+                          {'stage': 'list'})
     return [(inbox, 'inbox'), (sent, 'sent')] if sent != inbox else [(inbox, 'inbox')]
 
 
@@ -241,12 +304,14 @@ def _response_number(client, name):
 
 
 def _select_folder(client, folder):
-    result, selected = client.select(_folder_argument(folder), readonly=True)
+    result, selected = _run_imap_command('select', client.select, _folder_argument(folder), readonly=True)
     if result != 'OK':
-        raise MailFailure('imap_folder_unavailable', 'IMAP не разрешил открыть выбранную папку. Проверьте MAIL_MAILBOX и MAIL_SENT_FOLDER.')
-    validity = _response_number(client, 'UIDVALIDITY')
+        raise MailFailure('imap_folder_unavailable', 'IMAP не разрешил открыть выбранную папку. Проверьте MAIL_MAILBOX и MAIL_SENT_FOLDER.',
+                          _imap_response_detail('select', result, selected))
+    validity = _run_imap_command('select', _response_number, client, 'UIDVALIDITY')
     if validity is None or validity <= 0:
-        raise MailFailure('imap_uidvalidity_missing', 'Сервер не сообщил UIDVALIDITY. Синхронизация остановлена, чтобы не потерять письма.')
+        raise MailFailure('imap_uidvalidity_missing', 'Сервер не сообщил UIDVALIDITY. Синхронизация остановлена, чтобы не потерять письма.',
+                          {'stage': 'select'})
     # SELECT's count is a snapshot of this folder, not a filtered client count.
     # Do not issue SEARCH ALL on every batch just to populate a UI counter.
     count = next((int(value.strip()) for value in (selected or []) if isinstance(value, bytes) and value.strip().isdigit()), None)
@@ -258,9 +323,10 @@ def _select_folder(client, folder):
 
 
 def _search(client, criteria):
-    result, data = client.uid('search', None, criteria)
+    result, data = _run_imap_command('search', client.uid, 'search', None, criteria)
     if result != 'OK':
-        raise MailFailure('imap_search_failed', 'Сервер не выполнил поиск UID. Контрольная точка не изменена.')
+        raise MailFailure('imap_search_failed', 'Сервер не выполнил поиск UID. Контрольная точка не изменена.',
+                          _imap_response_detail('search', result, data))
     return sorted({int(uid) for part in (data or []) if isinstance(part, bytes) for uid in part.split() if uid.isdigit() and int(uid) > 0})
 
 
@@ -298,23 +364,11 @@ def _fetch_records(data):
 
 
 def _fetch_error(uid, stage, result=None, data=None, *, code='imap_fetch_failed'):
-    # Persist only bounded protocol identifiers. A NO/BAD response can contain
-    # a mailbox address or arbitrary server text, so never store it verbatim.
-    response_code = None
-    for part in data if isinstance(data, (list, tuple)) else [data]:
-        if isinstance(part, bytes):
-            match = re.match(rb'\s*\[([A-Z][A-Z0-9_-]{1,39})\]', part)
-            if match:
-                response_code = match.group(1).decode('ascii')
-                break
-    status = result.decode('ascii', errors='replace') if isinstance(result, bytes) else str(result or '')
-    status = status.upper() if status.upper() in {'OK', 'NO', 'BAD', 'BYE'} else 'UNKNOWN'
-    detail = {'uid': int(uid), 'stage': stage, 'imap_status': status}
-    if response_code:
-        detail['response_code'] = response_code
+    detail = {'uid': int(uid), **_imap_response_detail(stage, result, data)}
+    response_code = detail.get('response_code')
     stages = {'size': 'размера письма', 'body': 'содержимого письма',
               'body_partial': 'части письма', 'body_integrity': 'полноты письма'}
-    suffix = f', ответ {status}' + (f' [{response_code}]' if response_code else '')
+    suffix = f', ответ {detail["imap_status"]}' + (f' [{response_code}]' if response_code else '')
     return MailFailure(code, f'Не удалось получить {stages.get(stage, "письмо")} (UID {uid}{suffix}). '
                        'Письмо не отмечено загруженным; повторите загрузку истории. '
                        'Если ошибка повторится, передайте сотруднику UID, папку и этап из журнала.', detail)
@@ -349,30 +403,7 @@ def _fetch_payload(data, uid, expected_size, *, offset=None):
 
 
 def _uid_fetch(client, uid, query, stage):
-    try:
-        return client.uid('fetch', str(uid), query)
-    except (imaplib.IMAP4.error, OSError) as error:
-        failure = _failure(error)
-        detail = {'uid': uid, 'stage': stage}
-        if isinstance(error, imaplib.IMAP4.readonly):
-            detail['transport_error_type'] = 'IMAP4.readonly'
-        elif isinstance(error, imaplib.IMAP4.abort):
-            detail['transport_error_type'] = 'IMAP4.abort'
-            failure = MailFailure('imap_connection_failed', 'Связь с IMAP прервалась во время чтения письма.')
-        elif isinstance(error, imaplib.IMAP4.error):
-            detail['transport_error_type'] = 'IMAP4.error'
-            if str(error).startswith('UID command error: BAD '):
-                detail['imap_status'] = 'BAD'
-        else:
-            detail['transport_error_type'] = ('SSLError' if isinstance(error, ssl.SSLError) else
-                                              'TimeoutError' if isinstance(error, TimeoutError) else 'OSError')
-        # imaplib wraps server replies in exceptions. Keep only a fixed response
-        # code, including auth denials that must not trigger another attempt.
-        codes = re.findall(r'\[([A-Z][A-Z0-9_-]{1,39})\]', str(error)[:1024])
-        if codes:
-            allowed = next((code for code in codes if code in _FETCH_RESPONSE_CODES), 'UNKNOWN')
-            detail['response_code'] = next((code for code in codes if code in _FETCH_AUTH_CODES), allowed)
-        raise MailFailure(failure.code, failure.message, detail) from None
+    return _run_imap_command(stage, client.uid, 'fetch', str(uid), query, uid=uid)
 
 
 def _size_fetch(client, uid):
@@ -383,7 +414,7 @@ def _size_fetch(client, uid):
             raise
         # UID FETCH always includes the message UID in its response. The
         # single-attribute form still permits the strict size and UID checks.
-        client.response('FETCH')  # Clear any untagged results buffered before BAD.
+        _run_imap_command('size', client.response, 'FETCH', uid=uid)  # Clear buffered untagged results.
         return _uid_fetch(client, uid, 'RFC822.SIZE', 'size')
 
 
@@ -469,9 +500,20 @@ def _release(session, key, token):
 
 
 def run_dict(run):
-    result = {name: getattr(run, name) for name in ('id', 'kind', 'status', 'days', 'batch_size', 'imported', 'duplicates', 'fetched', 'errors', 'progress', 'has_more', 'stop_requested', 'error_code', 'error')}
+    result = {name: getattr(run, name) for name in ('id', 'kind', 'status', 'days', 'batch_size', 'imported', 'duplicates', 'fetched', 'errors', 'has_more', 'stop_requested', 'error_code', 'error')}
+    result.update(progress=_folder_entries(run), failure_detail=_run_failure_detail(run))
     result.update({name: _iso(getattr(run, name)) for name in ('created_at', 'started_at', 'finished_at')})
     return result
+
+
+def _folder_entries(run):
+    return [part for part in (run.progress or []) if 'run_failure' not in part]
+
+
+def _run_failure_detail(run):
+    # Keep run-wide failures in the existing JSON column without mixing them
+    # with folder coverage and checkpoints.
+    return next((part['run_failure'] for part in run.progress or [] if 'run_failure' in part), None)
 
 
 def _folder_progress(run, part):
@@ -526,6 +568,7 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
         run.errors = max(0, int(run.errors or 0) - 1)
     run.status, run.started_at, run.finished_at = 'running', run.started_at or utcnow(), None
     run.error, run.error_code, run.has_more = None, None, False
+    run.progress = _folder_entries(run)
     session.commit()
 
     def open_connection():
@@ -538,13 +581,29 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
 
     reconnect_delays = iter(_HISTORY_RECONNECT_DELAYS)
 
-    def fetch_with_reconnect(uid, folder, validity, heartbeat):
+    def read_heartbeat():
+        session.refresh(run)
+        if (stop_event is not None and stop_event.is_set()) or run.stop_requested:
+            raise MailFailure('worker_stopping', 'Чтение почты прервано по запросу остановки.')
+        _heartbeat(session, key, token)
+        session.commit()
+
+    def read_with_reconnect(read, *, restore_folder=None, validity=None):
         nonlocal client
         global _worker_client
 
         while True:
             try:
-                return _fetch(client, uid, heartbeat=heartbeat)
+                if client is None:
+                    client = open_connection()
+                    control = _control(session, key)
+                    control.last_connection, control.connection_error = utcnow(), None
+                    read_heartbeat()
+                    if restore_folder is not None and _select_folder(client, restore_folder) != validity:
+                        raise MailFailure('imap_uidvalidity_changed',
+                            'Идентификаторы писем изменились при повторном подключении. Запустите загрузку истории снова.',
+                            {'stage': 'select'})
+                return read(client)
             except MailFailure as failure:
                 detail = failure.detail
                 if (kind != 'history' or failure.code != 'imap_connection_failed'
@@ -555,8 +614,8 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 if delay is None:
                     raise
 
-            heartbeat()
-            _close_failed_fetch_connection(client)
+            read_heartbeat()
+            _close_interrupted_connection(client)
             if stop_event is not None:
                 with _worker_guard:
                     if _worker_client is client:
@@ -566,22 +625,11 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 sleep(delay)
             else:
                 stop_event.wait(delay)
-            heartbeat()
-            client = open_connection()
-            heartbeat()
-            if _select_folder(client, folder) != validity:
-                raise MailFailure('imap_uidvalidity_changed',
-                    'Идентификаторы писем изменились при повторном подключении. Запустите загрузку истории снова.',
-                    {'uid': uid, 'stage': detail['stage']}) from None
-            heartbeat()
+            read_heartbeat()
 
     try:
-        client = open_connection()
-        control = _control(session, key)
-        control.last_connection, control.connection_error = utcnow(), None
-        session.commit()
-        folders = discover_folders(client, config)
-        previous_progress = {part.get('folder'): part for part in (run.progress or [])}
+        folders = read_with_reconnect(lambda connection: discover_folders(connection, config))
+        previous_progress = {part.get('folder'): part for part in _folder_entries(run)}
         run.progress = [dict(previous_progress.get(folder, {}), folder=folder, kind=folder_kind,
                              status='pending' if folder not in previous_progress else previous_progress[folder].get('status', 'pending'))
                         for folder, folder_kind in folders]
@@ -595,7 +643,12 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
             if run.stop_requested:
                 run.status = 'stopped'
                 break
-            validity = _select_folder(client, folder)
+            validity = read_with_reconnect(lambda connection: _select_folder(connection, folder))
+
+            def search_in_folder(criteria):
+                return read_with_reconnect(lambda connection: _search(connection, criteria),
+                                           restore_folder=folder, validity=validity)
+
             state = session.scalar(select(MailFolderState).where(MailFolderState.account_key == key, MailFolderState.folder == folder))
             if state is None:
                 state = MailFolderState(account_key=key, folder=folder, kind=folder_kind)
@@ -616,14 +669,14 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 if not state.new_initialized:
                     if state.initial_upper_uid is None:
                         next_uid = _response_number(client, 'UIDNEXT')
-                        state.initial_upper_uid = max(0, next_uid - 1) if next_uid else max(_search(client, 'ALL'), default=0)
+                        state.initial_upper_uid = max(0, next_uid - 1) if next_uid else max(search_in_folder('ALL'), default=0)
                         state.initial_since = (utcnow().date() - timedelta(days=_safe_int(os.getenv('MAIL_INITIAL_DAYS'), 7, 1, 365))).isoformat()
                     since, upper = state.initial_since, state.initial_upper_uid
             session.commit()
             criteria = f'UID {cursor + 1}:{upper if upper is not None else "*"}'
             if since:
                 criteria += ' SINCE ' + _date_criterion(since)
-            uids = [] if upper == 0 else [uid for uid in _search(client, criteria) if uid > cursor and (upper is None or uid <= upper)]
+            uids = [] if upper == 0 else [uid for uid in search_in_folder(criteria) if uid > cursor and (upper is None or uid <= upper)]
             prior = previous_progress.get(folder, {})
             same_epoch = prior.get('uidvalidity') == validity
             retry_attempted = set(prior.get('retry_attempted_uids', [])) if same_epoch else set()
@@ -638,7 +691,7 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                     MailRemoteMessage.uidvalidity == validity, MailRemoteMessage.status == 'retryable',
                     MailRemoteMessage.inbox_id.is_(None), MailRemoteMessage.created_at < run.started_at))) - retry_attempted
                 if retry_uids:
-                    in_period = set(_search(client, 'SINCE ' + _date_criterion(since)))
+                    in_period = set(search_in_folder('SINCE ' + _date_criterion(since)))
                     uids = sorted(set(uids) | (retry_uids & in_period))
             limit = min(batch_size, _HISTORY_BATCH_LIMIT) if kind == 'history' else batch_size
             batch, more = uids[:limit], len(uids) > limit
@@ -674,17 +727,12 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                     if retrying:
                         retry_attempted.add(uid)
                         part['retry_attempted_uids'] = sorted(retry_attempted)
-                    def fetch_heartbeat():
-                        # A large ranged read can span several network calls.
-                        # Renew the lease without acknowledging this UID yet.
-                        session.refresh(run)
-                        if (stop_event is not None and stop_event.is_set()) or run.stop_requested:
-                            raise MailFailure('worker_stopping', 'Чтение письма прервано по запросу остановки; UID будет прочитан повторно.')
-                        _heartbeat(session, key, token)
-                        session.commit()
                     read_failure = None
                     try:
-                        raw, skip_reason = fetch_with_reconnect(uid, folder, validity, fetch_heartbeat)
+                        raw, skip_reason = read_with_reconnect(
+                            lambda connection: _fetch(connection, uid, heartbeat=read_heartbeat),
+                            restore_folder=folder, validity=validity,
+                        )
                         run.fetched += 1
                         consecutive_fetch_failures = 0
                     except MailFailure as failure:
@@ -793,7 +841,11 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
             run.finished_at = utcnow() if run.stop_requested else None
         else:
             failure = _failure(error)
-            run.status, run.error_code, run.error, run.finished_at = 'failed', failure.code, failure.message, utcnow()
+            message = failure.message
+            stage_label = _IMAP_SETUP_STAGES.get(failure.detail.get('stage'))
+            if stage_label:
+                message += f' Этап IMAP — {stage_label}.'
+            run.status, run.error_code, run.error, run.finished_at = 'failed', failure.code, message, utcnow()
             run.errors += 1
             control = _control(session, key)
             if failure.code.startswith('imap_') or failure.code == 'invalid_mail_configuration':
@@ -802,11 +854,18 @@ def sync_mailbox(session, *, kind='new', days=365, batch_size=100, actor='worker
                 state.error = failure.message
             if 'folder' in locals():
                 saved = next((dict(value) for value in run.progress or [] if value.get('folder') == folder), {'folder': folder})
-                saved.update(status='failed', error_code=failure.code, error=failure.message,
+                saved.update(status='failed', error_code=failure.code, error=message,
                              failed_attempts=int(saved.get('failed_attempts', 0)) + 1)
                 if failure.detail:
                     saved['failure_detail'] = dict(failure.detail)
+                else:
+                    saved.pop('failure_detail', None)
                 _folder_progress(run, saved)
+            if failure.detail:
+                detail = dict(failure.detail)
+                if 'folder_kind' in locals():
+                    detail['folder_kind'] = folder_kind
+                run.progress = [*_folder_entries(run), {'run_failure': detail}]
         session.commit()
     finally:
         _logout(client)
@@ -901,7 +960,7 @@ def store_mail_attachments(session, inbox):
 
 def _history_status(states, runs, unresolved_skips=0, unresolved=None):
     run = next((item for item in runs if item.kind == 'history'), None)
-    progress = list(run.progress or []) if run else []
+    progress = _folder_entries(run) if run else []
     days = run.days if run else 365
     scanned = bool(run and run.status == 'completed' and not run.has_more and states and
                    all(state.history_days == days and state.history_completed for state in states))
@@ -911,6 +970,7 @@ def _history_status(states, runs, unresolved_skips=0, unresolved=None):
         status = 'partial' if run.errors or unresolved_skips else 'completed' if scanned else 'queued' if run.has_more else 'incomplete'
     counts = [part.get('mailbox_messages') for part in progress]
     return {'run_id': run.id if run else None, 'days': days, 'status': status,
+            'error_code': run.error_code if run else None, 'failure_detail': _run_failure_detail(run) if run else None,
             'completed': completed, 'scanned_complete': scanned,
             'imported': run.imported if run else 0, 'fetched': run.fetched if run else 0,
             'duplicates': run.duplicates if run else 0, 'errors': max(run.errors if run else 0, unresolved_skips),
