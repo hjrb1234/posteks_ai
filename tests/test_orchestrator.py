@@ -100,6 +100,33 @@ def test_drive_model_followup_without_readable_alarm_does_not_repeat_model_quest
         assert 'код или сообщение' in outcome['content']
 
 
+def test_drive_alarm_followup_remembers_reported_cycle_timing(storage, monkeypatch):
+    from server import ai
+
+    turns = []
+
+    def provider(session, context, selected_model=None):
+        turns.append(deepcopy(context))
+        return plan(context, response='Когда появился код?'), {}
+
+    monkeypatch.setattr(ai, 'generate_plan', provider)
+    with storage() as session:
+        item = conversation(session)
+        respond(session, 'При какой неисправности привода появляется Er.810?', conversation=item, require_model=True)
+        outcome = respond(session, 'Во время рабочего цикла, это VEICHI SD700', conversation=item, require_model=True)
+        followup = respond(session, 'Что нужно сообщить про энкодер?', conversation=item, require_model=True)
+        new_alarm = respond(session, 'На том же приводе появился новый код Er.820.', conversation=item, require_model=True)
+
+        assert turns[1]['current_turn']['drive_alarm_timing'] == 'во время рабочего цикла'
+        assert turns[2]['current_turn']['drive_alarm_timing'] == 'во время рабочего цикла'
+        for answer in (outcome, followup):
+            assert 'Er.810 появился во время рабочего цикла' in answer['content']
+            assert 'Когда появился код?' not in answer['content']
+            assert 'при включении' not in answer['content']
+        assert 'drive_alarm_timing' not in turns[-1]['current_turn']
+        assert 'Er.820 появился при включении' in new_alarm['content']
+
+
 def test_intermittent_drive_stop_offers_safe_observation_without_a_model(storage):
     with storage() as session:
         outcome = respond(session,

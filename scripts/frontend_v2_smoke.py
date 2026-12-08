@@ -6,6 +6,7 @@ device scale factor; they do not claim execution on Windows itself.
 """
 from __future__ import annotations
 
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import time
 
 import httpx
 from email.message import EmailMessage
+from PIL import Image
 from playwright.sync_api import sync_playwright, expect
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -148,10 +150,23 @@ def main():
                     client.get_by_role('button', name='Включить светлую тему', exact=True).click()
                     checks.append('Guest: live backend, protected staff APIs401, readable Cyrillic, both themes, footer without fixed year')
 
+                    photo_bytes = BytesIO()
+                    Image.new('RGB', (160, 100), '#2173ad').save(photo_bytes, 'PNG')
+                    photo = {'name': 'test-photo.png', 'mimeType': 'image/png', 'buffer': photo_bytes.getvalue()}
+                    files = client.locator('.composer input[type=file]')
+                    files.set_input_files(photo)
+                    pending_photo = client.locator('.composer .pending-photo img')
+                    expect(pending_photo).to_be_visible()
+                    client.wait_for_function("document.querySelector('.pending-photo img')?.naturalWidth > 0")
+                    assert pending_photo.bounding_box()['y'] < client.locator('#chat-input').bounding_box()['y']
+                    client.get_by_role('button', name='Убрать test-photo.png из сообщения').click()
+                    expect(pending_photo).to_have_count(0)
+                    expect(client.locator('.user-message')).to_have_count(0)
+
                     marking = 'ТЕСТОВАЯ МАРКИРОВКА\nМодель PE38-12. Сведения сообщены клиентом.'
-                    client.locator('.composer input[type=file]').set_input_files({'name': 'test-marking.txt',
-                        'mimeType': 'text/plain', 'buffer': marking.encode()})
+                    files.set_input_files([{'name': 'test-marking.txt', 'mimeType': 'text/plain', 'buffer': marking.encode()}, photo])
                     expect(client.locator('.pending-attachments')).to_contain_text('test-marking.txt')
+                    expect(pending_photo).to_be_visible()
                     client.get_by_label('Ваш вопрос', exact=True).fill('Не понимаю, как определить нужный параметр. Модель PE38-12.')
                     with client.expect_response(lambda response: response.url.endswith('/api/chat') and response.request.method == 'POST') as sent:
                         client.get_by_role('button', name='Отправить вопрос', exact=True).click()
@@ -160,20 +175,30 @@ def main():
                     conversation_id = created['conversation_id']
                     expect(client.locator('.assistant-message')).to_have_count(1)
                     expect(client.locator('.chat-file')).to_contain_text('test-marking.txt')
+                    sent_photo = client.locator('.user-message .chat-message-photos img')
+                    expect(sent_photo).to_be_visible()
+                    client.wait_for_function("document.querySelector('.chat-message-photos img')?.naturalWidth > 0")
+                    assert sent_photo.bounding_box()['y'] < client.locator('.user-message .message-content').bounding_box()['y']
                     assert not client.locator('.source-card').count(), 'No source may be invented in an empty knowledge base'
                     state = _request(client, 'get', base + '/api/conversations/' + conversation_id)
-                    attachment_url = state['messages'][0]['attachments'][0]['url']
-                    assert client.request.get(base + attachment_url).status == 200
+                    attachment_urls = [file['url'] for file in state['messages'][0]['attachments']]
+                    assert len(attachment_urls) == 2 and sent_photo.get_attribute('src') in attachment_urls
                     other = browser.new_context()
-                    assert other.request.get(base + attachment_url).status == 404
+                    for attachment_url in attachment_urls:
+                        assert client.request.get(base + attachment_url).status == 200
+                        assert other.request.get(base + attachment_url).status == 404
                     assert other.request.get(base + '/api/conversations/' + conversation_id).status == 404
                     other.close()
+                    client.reload()
+                    expect(sent_photo).to_be_visible()
+                    client.wait_for_function("document.querySelector('.chat-message-photos img')?.naturalWidth > 0")
+                    expect(client.locator('.chat-file')).to_contain_text('test-marking.txt')
                     client.get_by_role('button', name='Позвать специалиста', exact=True).click()
                     client.get_by_label('Что передать специалисту?').fill('ТЕСТ: нужна дистанционная проверка маркировки, без выезда.')
                     client.get_by_role('button', name='Передать запрос', exact=True).click()
                     expect(client.locator('.client-handoff-status')).to_be_visible()
                     expect(client.locator('.client-handoff-status')).to_contain_text('Ответ специалиста появится')
-                    checks.append('Client TXT attachment persisted privately; other guest denied; real handoff retains owned dialogue')
+                    checks.append('Client photo thumbnail and TXT attachment survive reload; other guest denied; real handoff retains owned dialogue')
 
                     staff_context = browser.new_context(viewport={'width': 1440, 'height': 1000},
                         locale='ru-RU', timezone_id='Asia/Yekaterinburg')

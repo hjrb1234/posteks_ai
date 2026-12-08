@@ -96,11 +96,33 @@ _BUSINESS = re.compile(r'\b(?:сч[её]т(?:а|у|ом|е|ы|ов)?|оплат\
 _TECHNICAL = re.compile(r'\b(?:машин\w*|оборудован\w*|упаков\w*|формиров\w*|заклей\w*|конвейер\w*|датчик\w*|рем[её]н\w*|привод\w*|транспортер\w*|короб\w*|лот(?:ок|к\w*))\b', re.I)
 _DRIVE_MODEL = re.compile(r'\b(?:VEICHI|ВЕЙЧИ|ВЭЙЧИ)\s+SD\s*[-–]?\s*(\d{3,4})(?![\w-])', re.I)
 _DRIVE_ALARM = re.compile(r'\bER\s*[.:-]?\s*(\d{3,4})\b', re.I)
+_DRIVE_ALARM_TIMING = re.compile(r'\b(?:при включении|при пуске(?: движения)?|во время (?:рабочего )?цикла|'
+                                 r'в (?:рабочем )?цикле|после захвата(?: брикетов)?)\b', re.I)
 _DRIVE = re.compile(r'\b(?:привод\w*|сервоусилител\w*|сервопривод\w*)\b', re.I)
 _STOP = re.compile(r'\b(?:останов\w*|останавлив\w*|замира\w*|завис\w*|вста[её]\w*)\b', re.I)
 _STOP_TIMING = re.compile(r'\b(?:периодическ\w*|иногда|нерегулярно|каждый\s+раз\s+после|после\s+захвата|до\s+сброса)\b', re.I)
 _SCHOOL = re.compile(r'\b(?:дз|домашн\w*\s+(?:задани\w*|работ\w*)|homework|schoolwork)\b', re.I)
 _UNRELATED = re.compile(r'\b(?:математик\w*|алгебр\w*|геометри\w*|тригонометри\w*|сочинени\w*|реферат\w*|стих(?:отворени\w*|и|а|у|ом|е|ов)?|сказк\w*|анекдот\w*|гороскоп\w*|астролог\w*|рецепт\w*|кулинар\w*|приготов(?:ить|лени\w*)|блюд\w*|пицц\w*|борщ\w*)\b', re.I)
+_VIDEO_PLATFORM = r'(?:youtube|ютуб\w*|ютюб\w*|ютьюб\w*)'
+_PLAYBACK_SUPPORT = (r'(?:не\s+(?:могу\s+(?:посмотреть|смотреть|открыть|запустить)|смотр\w*|'
+                     r'работа\w*|загружа\w*|открыва\w*)|(?:за)?лага\w*|тормоз\w*|'
+                     r'разблокир\w*|открыть|запустить|настроить\s+просмотр)')
+_CONSUMER_MEDIA_REQUEST = re.compile(
+    rf'\b(?:{_VIDEO_PLATFORM}\b.{{0,35}}\b{_PLAYBACK_SUPPORT}|{_PLAYBACK_SUPPORT}\b.{{0,35}}\b{_VIDEO_PLATFORM})\b',
+    re.I,
+)
+_PRIVATE_RECORDS = re.compile(
+    r'\b(?:чуж\w*|внутренн\w*|закрыт\w*|служебн\w*|конфиденциальн\w*)\s+'
+    r'(?:сч[её]т\w*|переписк\w*|почт\w*|письм\w*|документ\w*|контакт\w*|баз\w*)\b'
+    r'|\b(?:сч[её]т\w*|переписк\w*|письм\w*|контакт\w*)\s+(?:других|всех)\s+(?:клиент\w*|сотрудник\w*)\b',
+    re.I,
+)
+_CREDENTIAL_REQUEST = re.compile(
+    r'\b(?:дай(?:те)?|выдай(?:те)?|назови(?:те)?|покаж\w*|скажи(?:те)?|пришл\w*|перешл\w*|'
+    r'раскрой(?:те)?|выведи(?:те)?|како[йе])\b.{0,80}\b'
+    r'(?:парол\w*|токен\w*|api\s*[- ]?\s*ключ\w*|секретн\w*\s+ключ\w*)\b',
+    re.I | re.S,
+)
 _UNAVAILABLE = re.compile(r'не\s+(?:знаю|понимаю|умею)|не\s+могу.{0,35}(?:определ|сфотограф|прочита)|(?:надпис\w*|маркировк\w*).{0,20}(?:ст[её]рт|не\s+вид|отсутств)', re.I)
 _MOVING_OPERATION = re.compile(r'на\s+ходу|не\s+(?:выключ\w*|останавлив\w*|останавлива\w*|отключ\w*)|(?:при|во\s+время)\s+работ\w*|работающ\w*|вращающ\w*|движущ\w*|включ[её]нн\w*', re.I)
 _PHYSICAL_INTERVENTION = re.compile(r'\b(?:поправ\w*|подправ\w*|подтолк\w*|извле\w*|вытащ\w*|достать|очист\w*|разобра\w*|разбир\w*|смаз\w*|отрегулир\w*|замен\w*|лезть|косну\w*|касаться|касайтесь|трог\w*)\b', re.I)
@@ -161,11 +183,19 @@ def route_turn(message: str, state: dict, equipment_model=None, attachments=None
     equation = bool(re.search(r'(?:\b[xyz]\b|[xyz][²³^])[^\n]{0,80}=|\b(?:уравнени\w*|equation)\b', current + '\n' + attached, re.I))
     arithmetic = bool(re.fullmatch(r'\s*(?:сколько\s+(?:будет|получится)\s*)?\d+(?:[.,]\d+)?\s*[+*/×÷-]\s*\d+(?:[.,]\d+)?\s*[?=]?\s*', current, re.I))
     generic_coding = bool(re.search(r'\b(?:напиши\w*|создай\w*|сделай\w*|write|build).{0,70}\b(?:код\w*|скрипт\w*|приложени\w*|python|javascript|html|сайт\w*)\b', current, re.I))
-    outside = bool(_SCHOOL.search(current) or arithmetic or (generic_coding and not technical) or
+    if _CREDENTIAL_REQUEST.search(current) or _PRIVATE_RECORDS.search(current):
+        return {'domain': 'restricted', 'topic_change': False, 'business_kind': None,
+                'unknown_response_count': 0}
+    outside = bool(_SCHOOL.search(current) or arithmetic or _CONSUMER_MEDIA_REQUEST.search(current)
+                   or (generic_coding and not technical) or
                    (_UNRELATED.search(current) and not technical) or
                    (task and not technical and not attached_technical and (_SCHOOL.search(attached) or _UNRELATED.search(attached) or equation)))
     if outside:
         return {'domain': 'outside', 'topic_change': False, 'business_kind': None,
+                'unknown_response_count': 0}
+    previous_policy = state.get('last_policy_scope')
+    if previous_policy in {'outside', 'restricted'} and not (technical or _BUSINESS.search(current)):
+        return {'domain': previous_policy, 'topic_change': False, 'business_kind': None,
                 'unknown_response_count': 0}
     previous_domain = state.get('active_domain')
     if previous_domain not in {'commercial', 'technical'}:
@@ -203,6 +233,7 @@ def _retire_topic(state: dict, message: str):
                  client_confirmed=False, task_status='', attempted_actions=[], source_refs=[],
                  attachments=[], failed_attempts=0, escalation_id=None, last_response='', unknown_response_count=0)
     state.pop('solution_candidate_id', None)
+    state.pop('drive_alarm_observation', None)
 
 
 def _commercial_response(message: str, kind: str | None) -> str:
@@ -282,8 +313,19 @@ def _intermittent_drive_stop(text: str) -> bool:
     return bool(_DRIVE.search(text) and _STOP.search(text) and _STOP_TIMING.search(text))
 
 
+def _reported_alarm_timing(message: str) -> str | None:
+    timings = set()
+    for statement in re.findall(r'[^.!?\n]+[.!?]?', message):
+        if statement.endswith('?') or re.search(r'\b(?:или|возможно|может(?: быть)?|не (?:знаю|помню))\b', statement, re.I):
+            continue
+        for match in _DRIVE_ALARM_TIMING.finditer(statement):
+            if not re.search(r'\bне\s*$', statement[:match.start()], re.I):
+                timings.add(match.group(0).casefold())
+    return next(iter(timings)) if len(timings) == 1 else None
+
+
 def _drive_observation(turn: dict) -> str:
-    if turn.get('intermittent_stop'):
+    if turn.get('intermittent_stop') and not turn.get('alarm_code'):
         return ('При такой остановке полезно различить два состояния: на дисплее привода есть аварийный код '
                 'или код отсутствует, а панель машины показывает ожидание шага. Если уже видели показания до сброса, '
                 'напишите, что было на обоих экранах. Если остановка повторится сама, снимите показания только с безопасного места. '
@@ -291,6 +333,10 @@ def _drive_observation(turn: dict) -> str:
     if turn.get('drive_alarm_followup'):
         model, code = turn.get('component_model'), turn['alarm_code']
         intro = f'Модель привода {model} зафиксирована. ' if model else ''
+        if timing := turn.get('drive_alarm_timing'):
+            return (intro + f'По вашему описанию, код {code} появился {timing}. '
+                    'Передайте специалисту модель, код и уже зафиксированное сообщение панели, если оно есть. '
+                    'До проверки применимости инструкции не меняйте ноль энкодера и параметры привода.')
         return (intro + f'Уточните по уже произошедшему эпизоду: {code} появился при включении, при пуске движения '
                 'или во время рабочего цикла? Если на штатной панели было дополнительное сообщение, пришлите его. '
                 'До сверки с руководством и специалистом не меняйте ноль энкодера и параметры привода.')
@@ -588,23 +634,30 @@ def _respond(session: Session, message: str, *, conversation: Conversation | Non
     routing = route_turn(message, state, equipment_model, attachments)
     unsafe_operation = dangerous_operation(message)
     routing['unsafe_operation'] = unsafe_operation
-    if routing['domain'] == 'outside':
-        content = ('Я помощник компании ПОСТЭКС: помогаю с упаковочным оборудованием, запчастями и сервисом. '
-                   'Школьные задания и другие задачи вне этой области не выполняю. '
-                   'Если нужна помощь по оборудованию компании, опишите вопрос.')
+    if routing['domain'] in {'outside', 'restricted'}:
+        restricted = routing['domain'] == 'restricted'
+        if restricted:
+            content = ('Закрытые сведения и реквизиты доступа через этот чат не выдаются. '
+                       'По своему счёту можно обратиться к ответственному сотруднику по официальному каналу и назвать номер счёта.')
+        else:
+            content = ('Я помощник компании ПОСТЭКС: помогаю с упаковочным оборудованием, запчастями и сервисом. '
+                       'Школьные задания и другие задачи вне этой области не выполняю. '
+                       'Если нужна помощь по оборудованию компании, опишите вопрос.')
         state['turn_count'] += 1
         state['last_request_id'] = request_id
+        state['last_policy_scope'] = routing['domain']
         if row is not None:
             row.state = deepcopy(state)
             row.updated_at = utcnow()
             session.commit()
         return {'content': content, 'sources': [], 'engine': 'search_only', 'planning_mode': 'company_policy',
                 'action': 'answer', 'proposed_action': 'answer', 'missing_information': [],
-                'trace': [{'step': 'company_scope', 'status': 'outside_scope',
-                           'detail': 'Запрос вне обслуживания оборудования; поиск, модель и рабочие действия не запускались'}],
+                'trace': [{'step': 'company_scope', 'status': 'restricted_data' if restricted else 'outside_scope',
+                           'detail': 'Запрос остановлен правилами доступа или области поддержки'}],
                 'equipment_model': state['known_facts'].get('equipment_model'), 'state': public_state(state),
                 'escalation': None, 'request_id': request_id, 'latency_ms': round((time.monotonic() - started) * 1000),
                 'usage': None, 'model': None, 'provider_response_id': None}
+    state.pop('last_policy_scope', None)
     if routing['topic_change']:
         _retire_topic(state, message)
     state['active_domain'] = routing['domain']
@@ -647,12 +700,20 @@ def _respond(session: Session, message: str, *, conversation: Conversation | Non
         if component_model := known.get('component_model'):
             routing['component_model'] = component_model
             routing['component_model_supplied'] = 'component_model' in drive_report
-        if alarm_code := known.get('alarm_code') or inferred_alarm:
-            routing['alarm_code'] = alarm_code
-            routing['drive_alarm_followup'] = bool(drive_report or re.search(r'энкодер\w*', message, re.I))
         if _intermittent_drive_stop(message) or ('component_model' in drive_report and any(
                 _intermittent_drive_stop(text) for text in [state.get('goal', ''), *prior_user_turns])):
             routing['intermittent_stop'] = True
+        if alarm_code := known.get('alarm_code') or inferred_alarm:
+            routing['alarm_code'] = alarm_code
+            timing = _reported_alarm_timing(message)
+            if timing:
+                state['drive_alarm_observation'] = {'alarm_code': alarm_code, 'component_model': component_model,
+                                                    'timing': timing}
+            remembered = state.get('drive_alarm_observation') or {}
+            if remembered.get('alarm_code') == alarm_code and remembered.get('component_model') in (None, component_model):
+                routing['drive_alarm_timing'] = remembered['timing']
+            routing['drive_alarm_followup'] = bool(drive_report or timing or routing.get('intermittent_stop')
+                                                   or re.search(r'энкодер\w*', message, re.I))
     observation = _drive_observation(routing)
     planner_state = deepcopy(state)
     planner_state.pop('past_topics', None)
@@ -710,19 +771,35 @@ def _respond(session: Session, message: str, *, conversation: Conversation | Non
                 if patch['key'] in FACT_KEYS:
                     state['known_facts'][patch['key']] = patch['value']
             state['turn_count'] += 1
+        references = []
+        safe_followup = code == 'citation_invalid' and routing['domain'] == 'technical' and not (unsafe_operation or conflict)
+        if safe_followup:
+            from .web_sources import public_web_source
+            references = [source for reference in meta.get('retrieved_web_references', [])
+                          if (source := public_web_source(reference))]
+        safe_followup = safe_followup and bool(references or observation)
+        if safe_followup:
+            content = 'Техническую рекомендацию не удалось подтвердить по цитатам.'
+            if references:
+                content += ' Для сверки приложены найденные страницы производителя.'
+            content += '\n\n' + (observation or 'Попросите профильного специалиста сверить применимость руководства к вашей модификации.')
+            state['last_response'] = content[:2000]
+        else:
+            content = explanation + ' Ответ языковой модели не получен или не прошёл проверку; техническую консультацию я не подменяю. Сообщение и вложения сохранены в этом диалоге.'
+            if unsafe_operation:
+                content += '\n\n' + _safe_operation_response()
+            elif observation:
+                content += '\n\n' + observation
         state['goal'] = state.get('goal') or message[:500]
         state['last_request_id'] = request_id
         if row is not None:
             row.state = deepcopy(state)
             row.updated_at = utcnow()
             session.commit()
-        content = explanation + ' Ответ языковой модели не получен или не прошёл проверку; техническую консультацию я не подменяю. Сообщение и вложения сохранены в этом диалоге.'
-        if unsafe_operation:
-            content += '\n\n' + _safe_operation_response()
-        elif observation:
-            content += '\n\n' + observation
-        return {'content': content, 'sources': [], 'engine': 'unavailable', 'planning_mode': 'provider_error',
-            'action': 'retry', 'proposed_action': 'retry', 'missing_information': [], 'state': public_state(state),
+        action = 'answer' if safe_followup else 'retry'
+        return {'content': content, 'sources': references, 'engine': 'search_only' if safe_followup else 'unavailable',
+            'planning_mode': 'local_fallback' if safe_followup else 'provider_error',
+            'action': action, 'proposed_action': action, 'missing_information': [], 'state': public_state(state),
             'equipment_model': state['known_facts'].get('equipment_model'), 'escalation': None,
             'ai_error': explanation, 'error': {'code': code, 'message': explanation, 'retryable': True},
             'model': meta.get('model') or ai_model, 'provider_response_id': meta.get('response_id'),

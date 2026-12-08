@@ -217,8 +217,8 @@ def _sources_from_document(url: str, body: bytes | str, query: ManualQuery, dead
 
     if isinstance(body, str):
         return match_pages([(None, body)])
-    import fitz
-    with fitz.open(stream=body, filetype='pdf') as document:
+    import pymupdf
+    with pymupdf.open(stream=body, filetype='pdf') as document:
         return match_pages((index + 1, document[index].get_text())
                            for index in range(min(document.page_count, 320)))
 

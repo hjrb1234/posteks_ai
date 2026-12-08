@@ -34,9 +34,12 @@ IMAGE_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
 VIDEO_TYPES = {'.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm'}
 MAX_VIDEO_BYTES = 25 * 1024 * 1024
 MAX_VIDEO_SECONDS = 180
+WINDOWS_FFMPEG_VERSION = '8.1.1'
 VIDEO_TOOL_SETUP = ('Установите FFmpeg вместе с ffprobe. Добавьте папку bin в PATH или укажите '
                     'FFMPEG_PATH и FFPROBE_PATH в локальном .env, затем перезапустите приложение.')
 _IS_WINDOWS = os.name == 'nt'
+if _IS_WINDOWS:
+    VIDEO_TOOL_SETUP = 'Остановите сервер, запустите install.bat и затем start.bat. ' + VIDEO_TOOL_SETUP
 
 
 class FFmpegToolError(ValueError):
@@ -50,6 +53,12 @@ def _configured_ffmpeg_tool(tool: str) -> str:
     return str(project_path(value)) if '/' in value or '\\' in value else value
 
 
+def windows_ffmpeg_directory() -> Path | None:
+    if _IS_WINDOWS and (local := os.getenv('LOCALAPPDATA')):
+        return Path(local) / 'POSTEKS AI' / f'ffmpeg-{WINDOWS_FFMPEG_VERSION}' / 'bin'
+    return None
+
+
 def _ffmpeg_binary(tool: str) -> str:
     configured = _configured_ffmpeg_tool(tool)
     if configured:
@@ -57,6 +66,8 @@ def _ffmpeg_binary(tool: str) -> str:
             return binary
         raise FFmpegToolError('configuration',
             f'Параметр {tool.upper()}_PATH указывает на недоступную программу. {VIDEO_TOOL_SETUP}')
+    if (managed := windows_ffmpeg_directory()) and (binary := shutil.which(str(managed / f'{tool}.exe'))):
+        return binary
     if binary := shutil.which(tool):
         return binary
     peer = _configured_ffmpeg_tool('ffprobe' if tool == 'ffmpeg' else 'ffmpeg')
@@ -78,6 +89,15 @@ def _ffmpeg_binary(tool: str) -> str:
     raise FFmpegToolError('unavailable', f'Не найден {tool}. {VIDEO_TOOL_SETUP}')
 
 
+def ffmpeg_tool_runs(binary: str | Path) -> bool:
+    try:
+        completed = subprocess.run([str(binary), '-version'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return completed.returncode == 0
+
+
 def video_tool_status() -> dict[str, str]:
     """Check that both installed executables can run, without reading a video."""
     status = {}
@@ -87,12 +107,7 @@ def video_tool_status() -> dict[str, str]:
         except FFmpegToolError as exc:
             status[tool] = exc.reason
             continue
-        try:
-            completed = subprocess.run([binary, '-version'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                       stderr=subprocess.DEVNULL, timeout=5, check=False)
-            status[tool] = 'unusable' if completed.returncode else 'ready'
-        except (OSError, subprocess.TimeoutExpired):
-            status[tool] = 'unusable'
+        status[tool] = 'ready' if ffmpeg_tool_runs(binary) else 'unusable'
     return status
 
 
@@ -160,7 +175,6 @@ def _ai_client(session, purpose, reserve=16000):
         from openai import OpenAI
         client = OpenAI(api_key=settings.openai_api_key, timeout=45, max_retries=0)
         model = ai.model_config(session)[purpose]
-        client.models.retrieve(model)
         yield client, model
     except HTTPException:
         raise

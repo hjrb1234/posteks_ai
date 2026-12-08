@@ -51,9 +51,9 @@ def test_external_urls_redirect_and_extract_only_allowed_document():
 
 
 def test_pdf_evidence_keeps_the_original_page():
-    import fitz
+    import pymupdf
 
-    with fitz.open() as pdf:
+    with pymupdf.open() as pdf:
         pdf.new_page().insert_text((72, 80), 'VEICHI SD700 test manual')
         pdf.new_page().insert_text((72, 80), 'Er.810. Synthetic alarm, no service action.')
         content = pdf.tobytes()
@@ -137,3 +137,49 @@ def test_web_source_is_grounded_and_survives_public_history(strict, monkeypatch,
             ]
     history = strict.client.get('/api/conversations/' + answer['conversation_id']).json()['messages']
     assert history[-1]['sources'][0]['url'] == MANUAL_URL
+
+
+def test_rejected_web_citation_keeps_safe_followup_and_public_reference(strict, monkeypatch):
+    import openai
+    from server.config import settings
+
+    monkeypatch.setattr(settings, 'web_search_enabled', True)
+    monkeypatch.setattr(settings, 'web_search_domains', 'veichi.com')
+    calls = []
+
+    class SDK:
+        def __init__(self, **kwargs):
+            self.responses = self
+
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            usage = SimpleNamespace(input_tokens=10, output_tokens=15)
+            if kwargs.get('tools'):
+                return SimpleNamespace(usage=usage, output=[{
+                    'type': 'web_search_call', 'status': 'completed', 'action': {'sources': [{'url': MANUAL_URL}]},
+                }])
+            body = json.loads(kwargs['input'])
+            assert body['sources'][0]['text'] == EXCERPT
+            reply = natural(body, 'REJECTED_MODEL_TEXT [1]', technical=True, quote='UNVERIFIED_QUOTE')
+            return SimpleNamespace(status='completed', id='resp_web_fixture', output=[],
+                                   output_text=json.dumps(reply), usage=usage)
+
+    monkeypatch.setattr(openai, 'OpenAI', SDK)
+    monkeypatch.setattr(web_sources, '_get_document', lambda *_: (MANUAL_URL, EXCERPT))
+    answer = post(strict.client, 'Во время рабочего цикла VEICHI SD700 показал Er.810. Нужна инструкция по энкодеру.')
+
+    assert len(calls) == 3 and calls[1]['input'] == calls[2]['input']
+    assert answer['engine'] == 'search_only'
+    assert answer['provider_diagnostics']['citation_error'] == 'quote_not_in_source'
+    assert answer['provider_diagnostics']['citation_retry']['citation_error'] == 'quote_not_in_source'
+    content = answer['message']['content']
+    assert 'Er.810 появился во время рабочего цикла' in content
+    assert 'Передайте специалисту' in content
+    assert 'REJECTED_MODEL_TEXT' not in content and 'UNVERIFIED_QUOTE' not in content
+    assert 'при включении' not in content
+    assert len(answer['message']['sources']) == 1
+    source = answer['message']['sources'][0]
+    assert source['url'] == MANUAL_URL and 'text' not in source and 'excerpt' not in source
+    history = strict.client.get('/api/conversations/' + answer['conversation_id']).json()['messages']
+    assert history[-1]['content'] == content
+    assert history[-1]['sources'] == [source]

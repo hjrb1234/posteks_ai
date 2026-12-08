@@ -24,6 +24,8 @@ if ($ShouldBuildFrontend) {
 & .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements.lock
 Assert-Exit 'Python-зависимости'
 if (!(Test-Path '.env')) { Copy-Item '.env.example' '.env' }
+& .\.venv\Scripts\python.exe -m scripts.install_video_tools
+if ($LASTEXITCODE -ne 0) { Write-Warning 'FFmpeg и ffprobe пока недоступны. Установка приложения продолжается. После устранения причины повторите install.bat и запустите check.bat.' }
 # Языки готовятся даже если Tesseract установлен вне PATH. Поиск исполняемого
 # файла также учитывает TESSERACT_CMD и Program Files/Tesseract-OCR.
 & .\.venv\Scripts\python.exe -m scripts.install_ocr

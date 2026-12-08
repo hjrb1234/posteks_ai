@@ -242,7 +242,7 @@ def _validate_citations(plan, submitted_sources: list[dict]) -> None:
 
 def generate_plan(session: Session, context: dict, selected_model: str | None = None) -> tuple[dict | None, dict]:
     """Generate a grounded proposal, with optional public evidence and one citation repair."""
-    from .orchestrator import ActionPlan
+    from .orchestrator import ActionPlan, _source_refs
     models = model_config(session)
     model = selected_model or models['main']
     diagnostic = {'invocation_id': uuid.uuid4().hex, 'model': model, 'provider_called': False,
@@ -301,6 +301,8 @@ def generate_plan(session: Session, context: dict, selected_model: str | None = 
             'Не повторяй уже отвеченные вопросы; если человек не понимает, объясни иначе и предложи доступную безопасную проверку. '
             'current_turn.component_model — модель узла, equipment_model в STATE — модель всей машины; не подменяй одну другой. '
             'Если эти данные или alarm_code уже сообщены, используй их и не проси заново. '
+            'Если current_turn.drive_alarm_timing указан, момент появления кода уже известен со слов клиента. '
+            'Учти его и не спрашивай снова, когда появился код. '
             'Начни с полезного следующего шага. При остановке узла можно предложить зафиксировать уже видимую '
             'индикацию привода или панели в момент сбоя с безопасного места, до сброса. '
             'Отделяй наблюдаемое от гипотез; не объявляй датчик или заедание причиной без подтверждения. '
@@ -517,7 +519,12 @@ def generate_plan(session: Session, context: dict, selected_model: str | None = 
     except Exception as exc:
         session.rollback()
         code, message, details = provider_failure(exc, diagnostic.get('stage', 'unknown'))
-        return unavailable(message, code, **details)
+        failed_plan, metadata = unavailable(message, code, **details)
+        if code == 'citation_invalid' and diagnostic.get('web_lookup_status') == 'found':
+            metadata['retrieved_web_references'] = _source_refs([
+                source for source in submitted_sources if source.get('source_type') == 'official_web'
+            ])
+        return failed_plan, metadata
     finally:
         try:
             close = getattr(client, 'close', None)
