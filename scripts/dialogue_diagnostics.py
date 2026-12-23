@@ -84,6 +84,10 @@ def summarize_request(request, *, capture_content=False):
               'store': clean.get('store')}
     if isinstance(parsed, dict):
         result['current_message'] = parsed.get('message')
+        processed = [a for a in parsed.get('attachments', []) if a.get('content_processed') and a.get('text')]
+        result['attachment_count'] = len(processed)
+        result['prior_attachment_count'] = sum(a.get('current_turn') is False for a in processed)
+        result['history_sha256'] = fingerprint(history)
         result['history_roles'] = [item.get('role') for item in history if isinstance(item, dict)] if isinstance(history, list) else []
     elif isinstance(parsed, list):
         roles = [item.get('role') for item in parsed if isinstance(item, dict)]
@@ -91,7 +95,7 @@ def summarize_request(request, *, capture_content=False):
         result['history_roles'] = roles[:-1] if roles and roles[-1] == 'user' else roles
         result['history_items'] = len(result['history_roles'])
         users = [item.get('content') for item in parsed if isinstance(item, dict) and item.get('role') == 'user']
-        result['current_message'] = users[-1] if users else None
+        result['current_message'] = users[-1] if users and isinstance(users[-1], str) else None
     else:
         result['current_message'] = parsed
     if capture_content:
@@ -137,12 +141,15 @@ class ProviderRecorder:
                     usage = getattr(response, 'usage', None)
                     record.update(status='returned', provider_response_id=getattr(response, 'id', None),
                                   provider_status=getattr(response, 'status', None),
+                                  output_present=bool(str(getattr(response, 'output_text', '') or '').strip()),
                                   input_tokens=getattr(usage, 'input_tokens', None),
                                   output_tokens=getattr(usage, 'output_tokens', None))
                     return response
                 except Exception as error:
-                    from server.ai import safe_api_error
-                    record.update(status='failed', error_type=type(error).__name__, error=safe_api_error(error))
+                    from server.ai import provider_failure
+                    code, message, diagnostic = provider_failure(error, 'generation')
+                    record.update(status='failed', error_type=type(error).__name__, error=message,
+                                  error_code=code, provider_diagnostics=diagnostic)
                     raise
 
         return RecordedOpenAI
@@ -216,7 +223,7 @@ def isolated_application(*, live, recorder, configured_models=None):
         engine.dispose()
 
 
-def install_material(client, factory, path):
+def install_material(client, factory, path, *, answer_access='client_answers'):
     from server.auth import hash_password
     from server.models import User
     if path.stat().st_size > 25 * 1024 * 1024:
@@ -232,7 +239,7 @@ def install_material(client, factory, path):
     if response.status_code != 200:
         raise RuntimeError('Материал не принят: HTTP ' + str(response.status_code))
     document = response.json()[0]
-    approved = client.patch(f'/api/documents/{document["id"]}', json={'answer_access': 'client_answers'})
+    approved = client.patch(f'/api/documents/{document["id"]}', json={'answer_access': answer_access})
     if approved.status_code != 200:
         raise RuntimeError('Не удалось разрешить ответы по временному материалу.')
     original_status = client.get(f'/api/documents/{document["id"]}/file').status_code

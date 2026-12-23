@@ -187,11 +187,14 @@ def application_turns(client, recorder, name, messages):
     recorder.path = 'application'
     for number, message in enumerate(messages, 1):
         recorder.turn = name + ':' + str(number)
+        start = len(recorder.requests)
         response = client.post('/api/chat', json={'message': message, **({'conversation_id': cid} if cid else {})})
         body = response.json() if response.headers.get('content-type', '').startswith('application/json') else {}
         cid = body.get('conversation_id', cid)
         rows.append({'input': message, 'response': body.get('message', {}).get('content'),
             'http_status': response.status_code, 'conversation_id': cid, 'engine': body.get('engine'),
+            'model': body.get('model'), 'request_id': body.get('request_id'), 'calls': recorder.requests[start:],
+            'error_code': (body.get('error') or {}).get('code'),
             'provider_response_id': body.get('provider_response_id'), 'provider_diagnostics': body.get('provider_diagnostics'),
             'error_detail': body.get('error'), 'state': body.get('state'),
             'sources': body.get('message', {}).get('sources', [])})
@@ -223,7 +226,7 @@ def check_web_answer(row=None, *, call_limit_reached=False):
                   evidence)
 
 
-def probe_integrations(models, *, check_model):
+def probe_integrations(models, *, check_model, probes=None):
     """Use separate synthetic chats so plain generation and web lookup have separate outcomes."""
     import openai
     from server.config import settings
@@ -246,6 +249,8 @@ def probe_integrations(models, *, check_model):
         with isolated_application(live=True, recorder=recorder, configured_models=models) as (client, _):
             if check_model:
                 row, = application_turns(client, recorder, 'connection', ['Здравствуйте!'])
+                if probes is not None:
+                    probes['connection'] = [row]
                 passed = (row['http_status'] == 200 and row['engine'] == 'openai'
                           and bool(row['provider_response_id'] and row['response']))
                 checks.append(result('model.connection', 'pass' if passed else 'fail', 'OpenAI',
@@ -255,6 +260,8 @@ def probe_integrations(models, *, check_model):
                     '' if passed else 'Проверьте код и этап ошибки в технических сведениях.'))
             if web_enabled:
                 row, = application_turns(client, recorder, 'web', [WEB_PROBE])
+                if probes is not None:
+                    probes['web'] = [row]
                 diagnostic = row['provider_diagnostics'] or {}
                 status = diagnostic.get('web_lookup_status')
                 details = {
@@ -418,7 +425,7 @@ def exercise_application(models, material, *, live, max_calls=20, report_live_sk
                 checks.append(result('model.grounded', 'pass' if source_ok else 'fail' if sourced[0].get('engine')!='openai' else 'warn', 'Ответ с источником',
                     'Проверены вызов и наличие ссылки; инженерная правильность всех рекомендаций автоматически не удостоверяется.',
                     {'source_count': len(sourced[0].get('sources',[])), **(sourced[0].get('provider_diagnostics') or {})},
-                    '' if source_ok else 'Проверьте этап ошибки или недостаточность найденного материала в приватном отчёте.'))
+                    '' if source_ok else 'Проверьте этап ошибки и число доступных источников в отчёте.'))
             symptom=application_turns(client, recorder, 'customer_symptom', [CUSTOMER_SYMPTOM])
             private['customer_symptom']=symptom
             checks.append(result('model.customer_symptom', 'pass' if symptom[0].get('engine')=='openai' else 'fail',
@@ -432,6 +439,8 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description='Проверка POSTEKS: OpenAI, веб-поиск, IMAP и локальные файлы.')
     parser.add_argument('--integrations', action='store_true',
         help='Проверить OpenAI и веб-поиск на тестовых данных, открыть папку IMAP только для чтения.')
+    parser.add_argument('--dialogues', action='store_true',
+        help='10 диалогов на искусственных данных через OpenAI, до 40 дополнительных вызовов.')
     parser.add_argument('--live', action='store_true', help='Реальные ограниченные вызовы OpenAI из локального .env.')
     parser.add_argument('--synthetic-only', action='store_true',
         help='Использовать искусственный документ в тестовом чате; рабочие документы проверяются только локально.')
@@ -439,8 +448,12 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, default=ROOT/'reports')
     args=parser.parse_args(argv)
     from scripts.selfcheck_report import write_reports
+    from scripts.selfcheck_dialogues import plan_dialogues, run_dialogues
+    dialogues = plan_dialogues() if args.dialogues else None
+    probes, provider_requests = {}, []
+    models = None
     checks, private, metadata = [], {}, {'created_at': datetime.now(timezone.utc).isoformat(),
-                                         'live_requested': args.live or args.integrations}
+                                         'live_requested': args.live or args.integrations or args.dialogues}
     stage='configuration'
     def add(items):
         checks.extend(items)
@@ -480,7 +493,7 @@ def main(argv=None):
             add([result('local.read', 'fail', 'Локальные данные',
                         'Не удалось прочитать рабочую базу или файлы. Подключения проверяются отдельно.')])
 
-        if args.synthetic_only or args.integrations:
+        if args.synthetic_only or args.integrations or args.dialogues:
             material = None
         metadata.update(model=models['main'], model_origin=model_origin,
                         test_material_kind='real' if material else 'synthetic')
@@ -489,13 +502,12 @@ def main(argv=None):
             {'model': models['main'], 'configured': bool(settings.openai_api_key)},
             '' if settings.openai_api_key else 'Задайте OPENAI_API_KEY в локальном .env и перезапустите проверку. Ключ в отчёт не входит.')])
 
-        provider_requests = []
         if args.integrations:
             stage = 'imap_connection'
             from scripts.selfcheck_imap import check_imap
             add([check_imap(mode)])
             stage = 'provider_integration_probes'
-            integration_checks, integration_recorder = probe_integrations(models, check_model=not args.live)
+            integration_checks, integration_recorder = probe_integrations(models, check_model=not args.live, probes=probes)
             add(integration_checks)
             provider_requests.extend(integration_recorder.requests)
         elif not args.live:
@@ -509,21 +521,48 @@ def main(argv=None):
         model_checks, model_private, recorder = exercise_application(models, material,
             live=args.live and bool(settings.openai_api_key),
             max_calls=20 - sum(r.get('provider_call_started') is True for r in provider_requests),
-            report_live_skip=args.live or not args.integrations)
+            report_live_skip=args.live or not (args.integrations or args.dialogues))
         add(model_checks);private.update(model_private)
         provider_requests.extend(recorder.requests)
+        if material is None:
+            for name in ('basic', 'technical', 'source', 'customer_symptom'):
+                if name in model_private:
+                    probes[name] = model_private[name]
+            for scenario in model_private.get('direct', {}).get('scenarios', []):
+                probes['direct_' + scenario['name']] = scenario['turns']
     except KeyboardInterrupt:
         add([result('runner.interrupted','warn','Проверка прервана','Сохранены результаты уже завершённых шагов. Полнота не заявляется.')])
     except Exception as exc:
         add([result('runner.error','fail','Проверка остановилась на внутренней ошибке',
             'Тип и этап ошибки сохранены без содержимого конфиденциальных данных.', {'exception_type':type(exc).__name__, 'stage':stage},
             'Передайте support_report.json. .env, рабочую БД и PRIVATE_details.json отправлять не нужно.')])
-    if 'provider_requests' in private:
-        requests = private['provider_requests']
-        metadata.update(provider_calls_started=sum(r.get('provider_call_started') is True for r in requests),
-            input_tokens=sum(int(r.get('input_tokens') or 0) for r in requests),
-            output_tokens=sum(int(r.get('output_tokens') or 0) for r in requests))
-    paths=write_reports(args.output, checks, metadata, private_details=private)
+    # A broken local file or unrelated probe must not silently cancel the suite.
+    if dialogues and models and not any(item['id'] == 'runner.interrupted' for item in checks):
+        try:
+            run_dialogues(models, dialogues, provider_requests)
+        except KeyboardInterrupt:
+            add([result('runner.interrupted', 'warn', 'Диалоги прерваны',
+                        'Сохранены ответы уже завершённых шагов.')])
+        except Exception as exc:
+            add([result('runner.dialogues', 'fail', 'Не удалось завершить диалоги',
+                        'Передайте support_report.json.', {'exception_type': type(exc).__name__})])
+    for dialogue in dialogues or []:
+        turns = dialogue['turns']
+        passed = sum(t['status'] == 'pass' for t in turns)
+        code = dialogue.get('code') or next((t.get('code') or t.get('error_code') for t in turns
+            if t['status'] == 'fail'), None)
+        details = f'Пройдено шагов: {passed} из {len(turns)}. Вопросы и ответы — в support_report.json.'
+        if dialogue['status'] == 'skipped':
+            details = ('Нет ключа OpenAI.' if code == 'missing_openai_key'
+                       else 'Диалог не запущен. Проверьте код ошибки и результаты предыдущих шагов.')
+        add([result('dialogue.' + dialogue['id'], dialogue['status'], dialogue['title'], details,
+            {'successful_turns': passed, 'expected_turns': len(turns), 'code': code,
+             'exception_type': dialogue.get('exception_type')})])
+    metadata.update(provider_calls_started=sum(r.get('provider_call_started') is True for r in provider_requests),
+        input_tokens=sum(int(r.get('input_tokens') or 0) for r in provider_requests),
+        output_tokens=sum(int(r.get('output_tokens') or 0) for r in provider_requests))
+    paths=write_reports(args.output, checks, metadata, dialogues=dialogues, probes=probes,
+                        private_details=private if metadata.get('test_material_kind') == 'real' else None)
     print('Отчёт: '+paths['html'], flush=True)
     print('Для поддержки: '+paths['support'], flush=True)
     return 1 if any(c['status']=='fail' for c in checks) else 2 if any(c['status'] in {'warn','skipped'} for c in checks) else 0

@@ -17,12 +17,13 @@ $CheckArgs = @('-m', 'scripts.selfcheck')
 if ($Offline) {
     Write-Host 'Проверка выполняется локально.'
 } else {
-    $CheckArgs += '--integrations'
+    $CheckArgs += @('--integrations', '--dialogues')
+    Write-Host '10 диалогов по 3 реплики. Тестовые фото и видео создаются автоматически.'
     if ($Live) {
         $CheckArgs += '--live'
-        Write-Host 'Расширенная проверка. До 20 запросов к OpenAI на тестовых данных.'
+        Write-Host 'Расширенная проверка. Всего до 60 запросов к OpenAI на тестовых данных.'
     } else {
-        Write-Host 'Проверка OpenAI, веб-поиска и IMAP. До 5 запросов к OpenAI на тестовых данных.'
+        Write-Host 'Проверка OpenAI, веб-поиска и IMAP. Всего до 45 запросов к OpenAI на тестовых данных.'
     }
     Write-Host 'OpenAI использует квоту локального ключа. IMAP открывает папку только для чтения.'
 }

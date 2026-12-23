@@ -2,7 +2,8 @@
 
 Check titles/details/resolutions are diagnostic prose supplied by the runner,
 not exception strings or material excerpts. Evidence and metadata use an
-allowlist. Actual model answers/materials belong only to PRIVATE_details.json.
+allowlist. Only explicitly synthetic test transcripts are shareable. Working
+material and any replies based on it belong only to PRIVATE_details.json.
 No report is uploaded or sent anywhere by this module.
 """
 from __future__ import annotations
@@ -14,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 import uuid
 
@@ -44,6 +46,11 @@ _USER_PATH = re.compile(r'(?:(?:[A-Z]:[\\/])?Users[\\/]|/home/)[^\\/\s]+', re.I)
 _CODE = re.compile(r'[A-Za-z0-9_.:/+\-]{1,160}\Z')
 
 _SAFE_KEYS = {
+    'number', 'engine', 'expected', 'action', 'planning_mode', 'conversation_id', 'turn_count',
+    'equipment_model', 'other_guest_status', 'step', 'latency_ms', 'provider_call_started',
+    'history_items', 'history_sha256', 'request_sha256', 'store', 'processing_status', 'processing_error_code',
+    'received', 'content_processed', 'analysis_kind', 'marker_seen', 'vision_ok', 'sample_times_seconds',
+    'output_present', 'audio_analyzed', 'file_available', 'original_private', 'source_type', 'answer_access',
     'model', 'models', 'main', 'fast', 'vision', 'audio', 'embedding', 'configured_model',
     'configured', 'connected', 'key_present', 'openai_key_present', 'provider_called',
     'provider_status', 'provider_response_id', 'response_id', 'provider_request_id', 'request_id',
@@ -78,10 +85,10 @@ _SAFE_KEYS = {
     'citation_error', 'citation_source_index', 'citation_retry', 'reasoning_tokens', 'usage',
     'web_lookup_status', 'web_lookup_error', 'web_lookup_diagnostics', 'web_lookup_model', 'web_lookup_retry',
 }
-_NESTED_KEYS = {'models', 'diagnostics', 'provider_diagnostics', 'runtime', 'folders',
+_NESTED_KEYS = {'sample_times_seconds', 'models', 'diagnostics', 'provider_diagnostics', 'runtime', 'folders',
                 'source_ids', 'sources', 'validation_errors', 'samples', 'missing_variable_names',
                 'first_missing_uids', 'citation_retry', 'usage', 'web_lookup_diagnostics', 'web_lookup_retry'}
-_NUMERIC_KEYS = {'days', 'history_days', 'uid', 'last_uid', 'history_last_uid', 'page', 'record_version',
+_NUMERIC_KEYS = {'number', 'turn_count', 'latency_ms', 'history_items', 'other_guest_status', 'days', 'history_days', 'uid', 'last_uid', 'history_last_uid', 'page', 'record_version',
     'document_id', 'solution_id', 'indexed', 'pending', 'processed', 'imported', 'duplicates', 'errors',
     'total', 'eligible', 'remaining', 'fetched', 'stored', 'sampled', 'mailbox_messages', 'unresolved_skips',
     'checked', 'missing', 'unresolved', 'expected_turns', 'successful_turns', 'sample_limit', 'provider_calls_started',
@@ -126,7 +133,7 @@ def _evidence(value: Any, key='', depth=0):
                 r'[a-z][a-z0-9_]*(?:_count|_total|_bytes|_seconds)', normalized))
             if normalized not in _SAFE_KEYS and not numeric:
                 continue
-            if numeric and not isinstance(item, (int, float, bool)) and item is not None:
+            if numeric and normalized != 'sample_times_seconds' and not isinstance(item, (int, float, bool)) and item is not None:
                 continue
             if isinstance(item, (dict, list)) and normalized not in _NESTED_KEYS and normalized not in {'location','languages','available_languages'}:
                 continue
@@ -180,6 +187,43 @@ def safe_support_payload(checks: list[dict], metadata: dict) -> dict:
         'sharing_note': 'Для разбора отправьте только support_report.json. Не прикладывайте .env, рабочую БД и PRIVATE_details.json.'}
 
 
+def _synthetic_text(value):
+    """Only for the fixed probes and generated fixtures, never working materials."""
+    if not isinstance(value, str):
+        return None
+    # A bad .env must not prevent the runner from writing its failure report.
+    settings = getattr(sys.modules.get('server.config'), 'settings', None)
+    if settings and settings.openai_api_key:
+        value = value.replace(settings.openai_api_key, '[СКРЫТО]')
+    return _prose(value, len(value))
+
+
+def _synthetic_turn(turn):
+    # Do not broaden the general evidence filter to accept free text, raw
+    # responses, document excerpts, exception messages or request payloads.
+    row = _evidence(turn)
+    row.update(question=_synthetic_text(turn.get('question', turn.get('input'))),
+               answer=_synthetic_text(turn.get('answer', turn.get('response'))))
+    if 'criteria' in turn:
+        row['criteria'] = {key: bool(value) for key, value in turn['criteria'].items()
+                           if re.fullmatch('[a-z_]+', key)}
+    if 'trace' in turn:
+        row['trace'] = [_evidence({'step': item.get('step'), 'status': item.get('status')})
+                        for item in turn['trace']]
+    if 'calls' in turn:
+        row['calls'] = [_evidence(call) for call in turn['calls']]
+    if 'media' in turn:
+        media = turn['media']
+        row['media'] = {**_evidence(media), 'analysis_text': _synthetic_text(media.get('analysis_text')),
+                        'calls': [_evidence(call) for call in media.get('calls', [])]}
+    return row
+
+
+def _synthetic_dialogue(item):
+    return {**_evidence(item), 'id': item['id'], 'title': _prose(item['title']),
+            'turns': [_synthetic_turn(turn) for turn in item['turns']]}
+
+
 def _private_value(value, depth=0):
     if depth > 15:
         return '[ОГРАНИЧЕНО ПО ГЛУБИНЕ]'
@@ -203,7 +247,7 @@ def _write_private(path: Path, text: str):
         stream.write(text)
 
 
-def _summary(payload):
+def _summary(payload, private_exists):
     counts = payload['counts']
     lines = ['ПОСТЭКС — проверка установленной программы', OVERALL_NAMES[payload['overall_status']],
         f"Пройдено: {counts['pass']}; ошибок: {counts['fail']}; замечаний: {counts['warn']}; не проверено: {counts['skipped']}.",
@@ -215,7 +259,8 @@ def _summary(payload):
         if check['evidence']: lines.append('Сведения: ' + json.dumps(check['evidence'], ensure_ascii=False, sort_keys=True))
         lines.append('')
     lines.append(payload['sharing_note'])
-    lines.append(PRIVATE_WARNING)
+    if private_exists:
+        lines.append(PRIVATE_WARNING)
     return '\n'.join(lines) + '\n'
 
 
@@ -248,20 +293,25 @@ summary{cursor:pointer}a{color:#995000}p{white-space:pre-wrap}footer{margin:25px
         private_note + '<footer>Файлы сформированы локально. Программа отчёта ничего не отправляла.</footer></main></body></html>'
 
 
-def write_reports(output_root: Path, checks: list[dict], metadata: dict, *, private_details: dict | None = None) -> dict:
+def write_reports(output_root: Path, checks: list[dict], metadata: dict, *, private_details: dict | None = None,
+                  dialogues=None, probes=None) -> dict:
     output_root = Path(output_root).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
     created = datetime.now(timezone(timedelta(hours=5)))
     directory = output_root / ('selfcheck_' + created.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:8])
     directory.mkdir(mode=0o700)
     payload = safe_support_payload(checks, metadata)
+    if dialogues is not None:
+        payload['dialogues'] = [_synthetic_dialogue(item) for item in dialogues]
+    if probes is not None:
+        payload['probes'] = {name: [_synthetic_turn(row) for row in rows] for name, rows in probes.items()}
     payload['created_at'] = created.isoformat(timespec='seconds')
     support = directory / 'support_report.json'
     summary = directory / 'SUMMARY.txt'
     html = directory / 'REPORT.html'
     private = directory / 'PRIVATE_details.json' if private_details is not None else None
     _write_private(support, json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
-    _write_private(summary, _summary(payload))
+    _write_private(summary, _summary(payload, private is not None))
     if private:
         details = {'private_report_do_not_share': True, 'warning': PRIVATE_WARNING,
                    'created_at': payload['created_at'], 'details': _private_value(private_details)}
